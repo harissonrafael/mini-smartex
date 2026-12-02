@@ -2,7 +2,7 @@
 
 Versão de estudo, em escala reduzida, do pipeline de dados do projeto SMARTEX (extrusão de cabos, MPT Cable). O plano completo está em `../../../docs/plano-de-estudos.md`, seção 8.
 
-Etapas feitas: **simulador da extrusora v1** (19/11), **sinal analógico 4–20 mA** (20/11) e **OPC-UA com StatusCode e timestamps** (23/11).
+Etapas feitas: **simulador da extrusora v1** (19/11), **sinal analógico 4–20 mA** (20/11), **OPC-UA com StatusCode e timestamps** (23/11) e **coletor v1 com asyncio produtor/consumidor** (24/11).
 
 ## Como rodar
 
@@ -193,3 +193,50 @@ Os testes ficam em `tests/test_opcua.py`. O último sobe um servidor OPC-UA de v
 ## Observação sobre o pymodbus
 
 O código do servidor segue a API documentada do pymodbus 3.16. Em 23/11, o simulador rodou com o pymodbus real e o leitor Modbus leu dele normalmente. Se algo falhar depois de uma atualização do pymodbus, o ponto a olhar é `criar_dispositivo()` e a chamada `server.async_setValues` em `simulador.py`.
+
+## Atividades de 24/11: coletor v1 (asyncio produtor/consumidor)
+
+O `leitor` lê e imprime na mesma volta do loop. Se imprimir (ou, no futuro, gravar no banco) demorar, a próxima leitura do CLP atrasa. O `coletor` separa as duas coisas com uma fila:
+
+```
+┌──────────┐   asyncio.Queue   ┌────────────┐
+│ produtor │ ────────────────► │ consumidor │ ──► dados/leituras-AAAA-MM-DDTHH-MM-SS.jsonl
+│ (Modbus) │   (com limite)    │ (em lotes) │     (no P1: RabbitMQ)
+└──────────┘                   └────────────┘
+```
+
+```bash
+uv run simulador                  # terminal 1
+uv run coletor                    # terminal 2: grava em ./dados (Ctrl+C para parar)
+uv run coletor --duracao 30       # roda 30 s e sai sozinho
+```
+
+Cada linha do JSONL é uma leitura no formato **longo**, o mesmo da tabela `leitura` do guia do dicionário:
+
+```json
+{"id": "EXT01_TEMP_ZONA1@2026-12-01T18:39:32.604421-03:00", "ts": "2026-12-01T18:39:32.604421-03:00", "tag": "EXT01_TEMP_ZONA1", "valor": 170.34, "qualidade": "Good", "status": null}
+```
+
+**Decisões de projeto (e por quê)**
+
+| Decisão | Por quê |
+|---|---|
+| Produtor e consumidor em tarefas separadas, ligados por `asyncio.Queue` | O ritmo de leitura do CLP não depende da velocidade do destino |
+| Fila **com limite** (`--fila`, padrão 1000) e `put_nowait` | Se o destino parar, a memória não cresce até travar. O produtor descarta e conta (`descartadas`). Não perder nada é o tema do store-and-forward (26/11) |
+| Gravação em **lotes** (`--lote`, padrão 50, ou o que chegar em 1 s) | Gravar uma leitura por vez é caro, seja em disco, fila ou banco |
+| Ritmo de **taxa fixa** | Com `sleep(1)` depois de cada leitura, a volta dura 1 s + o tempo da leitura, e o horário escorrega ao longo do dia. Aqui a próxima varredura é marcada a partir da anterior |
+| `asyncio.timeout` em cada leitura (2 s) | Uma leitura travada não pode segurar o coletor para sempre |
+| Gravação em disco com `asyncio.to_thread` | Escrever em arquivo bloqueia. Numa thread, o loop do asyncio continua livre |
+| **Parada limpa**: para de ler → esvazia a fila → fecha o destino | No Ctrl+C, o que já foi lido é gravado antes de sair |
+| Qualidade com os nomes do OPC-UA (`Good`, `Uncertain`, `Bad` + motivo) | Leituras Modbus e OPC-UA chegam ao banco no mesmo formato. O diagnóstico NE43 da pressão vira `BadSensorFailure` |
+| `id` = `tag@timestamp` | Identifica cada leitura de forma única. É a base para gravar sem duplicar no store-and-forward e no banco |
+
+**Exercícios**
+
+1. Rode `uv run simulador` e `uv run coletor --duracao 20`. No fim, o resumo deve fechar a conta: as leituras gravadas devem ser iguais a varreduras × 11 tags. Confira com `wc -l dados/*.jsonl` no Git Bash.
+2. Rode `uv run simulador --curto 30` com o coletor. Procure as linhas da pressão com `"qualidade": "Bad"` e `"valor": null`.
+3. **Derrube o simulador** com o coletor rodando e suba de novo. Repare nas "falhas de leitura" no log e no resumo, e no buraco de horário no JSONL. A reconexão ainda é de intervalo fixo: o backoff exponencial é o tema de 25/11.
+4. **Destino lento:** em `DestinoJsonl.gravar`, acrescente `await asyncio.sleep(2)` e rode com `--fila 50 --lote 10`. Veja o aviso "Fila cheia" e o total de descartadas no resumo, e confirme que as varreduras continuaram no ritmo. Depois desfaça a mudança.
+5. **Ritmo fixo × `sleep` simples:** troque o fim de `produzir` por um `await asyncio.sleep(intervalo)` e compare quantas varreduras saem em 60 s, com o simulador rodando. Depois desfaça.
+6. Leia `tests/test_coletor.py`: os testes cobrem lotes, parada limpa, falha de leitura, destino lento e ritmo, todos sem rede.
+7. **Para pensar:** o `ts` é a hora do coletor. E se o coletor ficar 10 minutos sem conseguir gravar? A resposta é o store-and-forward (26/11).

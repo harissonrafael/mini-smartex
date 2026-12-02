@@ -14,6 +14,7 @@ dependencies = [
 simulador = "mini_smartex.simulador:main"
 leitor = "mini_smartex.leitor:main"
 leitor-opcua = "mini_smartex.leitor_opcua:main"
+coletor = "mini_smartex.coletor:main"
 
 [dependency-groups]
 dev = [
