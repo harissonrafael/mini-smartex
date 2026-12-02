@@ -240,3 +240,17 @@ Cada linha do JSONL é uma leitura no formato **longo**, o mesmo da tabela `leit
 5. **Ritmo fixo × `sleep` simples:** troque o fim de `produzir` por um `await asyncio.sleep(intervalo)` e compare quantas varreduras saem em 60 s, com o simulador rodando. Depois desfaça.
 6. Leia `tests/test_coletor.py`: os testes cobrem lotes, parada limpa, falha de leitura, destino lento e ritmo, todos sem rede.
 7. **Para pensar:** o `ts` é a hora do coletor. E se o coletor ficar 10 minutos sem conseguir gravar? A resposta é o store-and-forward (26/11).
+
+**Resultados (02/12)**, medidos nos arquivos de `dados/`:
+
+| Exercício | Resultado |
+|---|---|
+| 1. Conta fechada | 20 varreduras × 11 tags = 220 linhas, 220 `id` únicos, intervalo médio de 1,0004 s |
+| 2. Curto na pressão | 27 linhas `Bad`/`BadSensorFailure` com `valor` nulo, só em `EXT01_PRESSAO_MASSA` |
+| 3. Simulador derrubado | Um buraco de 29 s no JSONL e nenhuma varredura duplicada na volta. Com backoff (25/11), a volta deve continuar rápida sem martelar o CLP |
+| 4. Destino lento | Gravadas 660 de cerca de 1.330 leituras em 121 s. O destino dava conta de ~5 leituras/s contra 11/s lidas, e o resto foi descartado |
+| 5. `sleep` simples | Intervalo médio de 1,0095 s contra 1,0004 s da taxa fixa: perto de 0,9 % a menos, ou cerca de 800 varreduras perdidas por dia |
+
+Dois pontos para levar adiante:
+- **No exercício 4 sobraram varreduras incompletas** (2 ou 10 tags em vez de 11): o descarte é por leitura, então a fila enche no meio de uma varredura. Para análise isso atrapalha, porque um "retrato" da máquina fica pela metade. Alternativas: descartar a varredura inteira ou, melhor, não descartar e guardar em disco (store-and-forward, 26/11).
+- **Um arquivo por execução:** `DestinoJsonl` passou a nomear o arquivo pela hora da primeira leitura (`leituras-AAAA-MM-DDTHH-MM-SS.jsonl`), com arquivo novo na virada do dia. Execuções diferentes não se misturam, e os testes cobrem os dois casos.
