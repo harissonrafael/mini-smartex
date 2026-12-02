@@ -21,6 +21,11 @@ Uso:
     uv run coletor                     # grava em ./dados/leituras-AAAA-MM-DDTHH-MM-SS.jsonl
     uv run coletor --duracao 30        # roda 30 s e sai sozinho
     uv run coletor --lote 100 --fila 2000
+    uv run coletor --reconexao-min 1 --reconexao-max 30 --jitter 0.5
+
+Resiliência (25/11): a conexão com o CLP é tratada por `LeitorModbus`, com
+backoff exponencial com teto e jitter (`resiliencia.py`) e detecção de conexão
+"zumbi" (aberta, mas sem responder).
 """
 
 from __future__ import annotations
@@ -35,11 +40,16 @@ from pathlib import Path
 from typing import Protocol
 
 from mini_smartex import codec, dicionario, mapa, tempo
+from mini_smartex.resiliencia import Backoff, Reconectador
 
 log = logging.getLogger("coletor")
 
 DEVICE_ID = 1
 TIMEOUT_LEITURA_S = 2.0  # uma leitura Modbus que passa disso é tratada como falha
+# Falhas seguidas (timeout ou erro de comunicação) com a conexão ainda "aberta"
+# antes de fechá-la à força para reconectar: é a conexão zumbi, comum quando um
+# switch ou firewall no caminho derruba a sessão sem avisar.
+FALHAS_SEGUIDAS_PARA_RECONECTAR = 3
 
 # Qualidade das leituras, nos mesmos nomes do StatusCode do OPC-UA (23/11), para
 # que leituras Modbus e OPC-UA cheguem ao banco no mesmo formato.
@@ -156,6 +166,10 @@ class Contadores:
         self.varreduras = 0
         self.falhas_leitura = 0
         self.descartadas = 0
+        # Horários de varredura que passaram sem leitura porque a volta anterior
+        # demorou (ex.: esperando um timeout). Com eles a conta fecha:
+        # varreduras + falhas_leitura + puladas ≈ duração / intervalo.
+        self.puladas = 0
 
 
 async def produzir(
@@ -191,7 +205,9 @@ async def produzir(
         proxima += intervalo
         atraso = relogio.time() - proxima
         if atraso > 0:  # a volta demorou mais que o intervalo: pula para o próximo horário
-            proxima += intervalo * (int(atraso // intervalo) + 1)
+            puladas = int(atraso // intervalo) + 1
+            contadores.puladas += puladas
+            proxima += intervalo * puladas
         await asyncio.sleep(max(0.0, proxima - relogio.time()))
 
 
@@ -253,50 +269,110 @@ async def coletar(
         await asyncio.gather(produtor, consumidor, return_exceptions=True)
         await destino.fechar()
         log.info(
-            "Resumo: %d varreduras, %d falhas de leitura, %d leituras descartadas",
+            "Resumo: %d varreduras, %d falhas de leitura, %d varreduras puladas, %d leituras descartadas",
             contadores.varreduras,
             contadores.falhas_leitura,
+            contadores.puladas,
             contadores.descartadas,
         )
     return contadores
 
 
+class LeitorModbus:
+    """Uma varredura por chamada de `ler()`, com a política de resiliência de 25/11.
+
+    - Sem conexão: tenta reconectar **só quando o backoff permite**. Fora da hora,
+      devolve None na hora, então o produtor segue no ritmo e a varredura perdida
+      fica contada em `falhas_leitura`.
+    - Conexão zumbi: depois de `limite_falhas` timeouts ou erros de comunicação
+      seguidos, fecha a conexão para forçar uma reconexão limpa.
+    - Resposta de erro do CLP (ex.: endereço inválido) **não** conta como zumbi: o
+      CLP respondeu, então reconectar não resolve.
+    """
+
+    def __init__(
+        self,
+        client,
+        reconectador: Reconectador,
+        inicio: int,
+        quantidade: int,
+        *,
+        timeout: float = TIMEOUT_LEITURA_S,
+        limite_falhas: int = FALHAS_SEGUIDAS_PARA_RECONECTAR,
+        erros: tuple[type[BaseException], ...] | None = None,
+    ) -> None:
+        if erros is None:  # import tardio: os testes rodam sem o pymodbus
+            from pymodbus.exceptions import ModbusException
+
+            erros = (TimeoutError, ModbusException, OSError)
+        self.client = client
+        self.reconectador = reconectador
+        self.inicio, self.quantidade = inicio, quantidade
+        self.timeout = timeout
+        self.limite_falhas = limite_falhas
+        self.erros = erros
+        self.falhas_seguidas = 0
+        self.conexoes_zumbis = 0
+
+    async def ler(self) -> dict[int, int] | None:
+        if not self.client.connected:
+            if not await self.reconectador.tentar():
+                return None
+            self.falhas_seguidas = 0
+        try:
+            # Margem sobre o timeout do próprio pymodbus: quem deve estourar primeiro
+            # é ele, que devolve um erro claro. Este é só o cinto de segurança.
+            async with asyncio.timeout(self.timeout * 1.5):
+                resposta = await self.client.read_holding_registers(
+                    self.inicio, count=self.quantidade, device_id=DEVICE_ID
+                )
+        except self.erros as erro:
+            self._falha_de_comunicacao(erro)
+            return None
+        if resposta.isError():
+            log.warning("CLP respondeu com erro: %s", resposta)
+            return None
+        self.falhas_seguidas = 0
+        return dict(enumerate(resposta.registers, start=self.inicio))
+
+    def _falha_de_comunicacao(self, erro: BaseException) -> None:
+        self.falhas_seguidas += 1
+        log.warning("Falha na leitura (%d seguida(s)): %r", self.falhas_seguidas, erro)
+        if self.falhas_seguidas >= self.limite_falhas and self.client.connected:
+            log.warning(
+                "%d falhas seguidas com a conexão aberta: fechando para reconectar",
+                self.falhas_seguidas,
+            )
+            self.conexoes_zumbis += 1
+            self.client.close()
+            self.reconectador.perdeu_conexao()
+            self.falhas_seguidas = 0
+
+
 async def executar(args: argparse.Namespace) -> None:
     from pymodbus.client import AsyncModbusTcpClient
-    from pymodbus.exceptions import ModbusException
-
-    from mini_smartex.leitor import conectar
 
     caminho = Path(args.dicionario) if args.dicionario else dicionario.localizar_dicionario()
     tags = dicionario.carregar(caminho)
     inicio, quantidade = mapa.faixa_de_leitura(tags)
 
-    client = AsyncModbusTcpClient(args.host, port=args.porta)
-    await conectar(client, args.reconexao, insistir=True)
-
-    async def ler() -> dict[int, int] | None:
-        """Uma varredura. Reconexão aqui ainda é simples (intervalo fixo): o
-        backoff exponencial é o tema de 25/11."""
-        if not client.connected:
-            log.warning("Sem conexão com o CLP; tentando reconectar")
-            client.close()
-            await conectar(client, args.reconexao, insistir=True)
-        try:
-            async with asyncio.timeout(TIMEOUT_LEITURA_S):
-                resposta = await client.read_holding_registers(inicio, count=quantidade, device_id=DEVICE_ID)
-        except (TimeoutError, ModbusException, OSError) as erro:
-            log.warning("Falha na leitura: %s", erro)
-            return None
-        if resposta.isError():
-            log.warning("CLP respondeu com erro: %s", resposta)
-            return None
-        return dict(enumerate(resposta.registers, start=inicio))
+    # A política de resiliência fica toda aqui, num lugar só:
+    # - reconnect_delay=0 desliga a reconexão automática do pymodbus (exponencial,
+    #   sem jitter, em segundo plano), que disputaria a conexão com o Reconectador;
+    # - retries=0: uma tentativa por varredura; quem repete é a próxima varredura;
+    # - timeout vale para conectar e para esperar a resposta.
+    client = AsyncModbusTcpClient(
+        args.host, port=args.porta, timeout=TIMEOUT_LEITURA_S, retries=0, reconnect_delay=0
+    )
+    backoff = Backoff(base=args.reconexao_min, teto=args.reconexao_max, jitter=args.jitter)
+    reconectador = Reconectador(client.connect, backoff)
+    leitor = LeitorModbus(client, reconectador, inicio, quantidade)
 
     destino = DestinoJsonl(Path(args.saida))
     log.info("Coletando %d tags a cada %g s -> %s (Ctrl+C para parar)", len(tags), args.intervalo, args.saida)
     try:
         await coletar(
-            ler,
+            leitor.ler,
             tags,
             destino,
             intervalo=args.intervalo,
@@ -306,6 +382,12 @@ async def executar(args: argparse.Namespace) -> None:
         )
     finally:
         client.close()
+        log.info(
+            "Conexão: %d reconexões, %d tentativas falhas, %d conexões zumbis fechadas",
+            reconectador.reconexoes,
+            reconectador.tentativas_falhas,
+            leitor.conexoes_zumbis,
+        )
 
 
 def main() -> None:
@@ -317,7 +399,9 @@ def main() -> None:
     parser.add_argument("--lote", type=int, default=50, help="leituras por gravação")
     parser.add_argument("--duracao", type=float, default=None, help="segundos até parar sozinho")
     parser.add_argument("--saida", default="dados", help="pasta dos arquivos JSONL")
-    parser.add_argument("--reconexao", type=float, default=5.0, help="segundos entre tentativas de conexão")
+    parser.add_argument("--reconexao-min", type=float, default=1.0, help="primeira espera do backoff (s)")
+    parser.add_argument("--reconexao-max", type=float, default=30.0, help="teto do backoff (s)")
+    parser.add_argument("--jitter", type=float, default=0.5, help="0 = sem sorteio; 1 = espera entre 0 e o valor")
     parser.add_argument("--dicionario", default=None)
     args = parser.parse_args()
 

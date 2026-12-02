@@ -254,3 +254,43 @@ Cada linha do JSONL é uma leitura no formato **longo**, o mesmo da tabela `leit
 Dois pontos para levar adiante:
 - **No exercício 4 sobraram varreduras incompletas** (2 ou 10 tags em vez de 11): o descarte é por leitura, então a fila enche no meio de uma varredura. Para análise isso atrapalha, porque um "retrato" da máquina fica pela metade. Alternativas: descartar a varredura inteira ou, melhor, não descartar e guardar em disco (store-and-forward, 26/11).
 - **Um arquivo por execução:** `DestinoJsonl` passou a nomear o arquivo pela hora da primeira leitura (`leituras-AAAA-MM-DDTHH-MM-SS.jsonl`), com arquivo novo na virada do dia. Execuções diferentes não se misturam, e os testes cobrem os dois casos.
+
+## Atividades de 25/11: resiliência (backoff com jitter e conexão zumbi)
+
+Até o 24/11, o coletor reconectava num intervalo fixo e **bloqueava o produtor** enquanto tentava. Agora a política fica em `resiliencia.py` e no `LeitorModbus` do `coletor.py`:
+
+```bash
+uv run simulador                                        # terminal 1
+uv run coletor                                          # terminal 2 (padrão: 1 s a 30 s, jitter 0,5)
+uv run coletor --reconexao-min 1 --reconexao-max 30 --jitter 0.5
+```
+
+**Decisões de projeto (e por quê)**
+
+| Decisão | Por quê |
+|---|---|
+| **Backoff exponencial com teto**: 1, 2, 4, 8, 16, 30, 30... s | Tenta rápido numa queda curta e não martela o CLP numa queda longa. O teto limita o atraso para perceber que o CLP voltou |
+| **Jitter**: cada espera é sorteada entre 50 % e 100 % do valor (`--jitter 0.5`) | Quando vários coletores perdem a conexão juntos (switch, CLP reiniciado), sem jitter todos voltam no mesmo instante, em ondas. `--jitter 1` é o *full jitter* (de 0 ao valor) |
+| O `Reconectador` **não bloqueia**: fora da hora, devolve "sem leitura" na hora | O produtor continua no ritmo, e cada horário perdido fica contado em `falhas_leitura`. No log, a retomada aparece com o tempo que ficou fora |
+| A reconexão automática do pymodbus fica **desligada** (`reconnect_delay=0`, `retries=0`) | O pymodbus 3.16 já reconecta sozinho em segundo plano (exponencial, sem jitter) e repete cada requisição 3 vezes. Duas políticas disputando a mesma conexão confundem: quem reconectou? Quantas vezes? A política fica num lugar só, com log e contadores |
+| **Conexão zumbi**: 3 falhas de comunicação seguidas com a conexão "aberta" → fecha e reconecta | Um switch ou firewall no caminho pode derrubar a sessão sem avisar. O socket parece aberto, e todas as leituras dão timeout para sempre |
+| Resposta de **erro do CLP** (ex.: endereço inválido) não conta como zumbi | O CLP respondeu, então reconectar não resolve. É erro de configuração (dicionário), não de rede |
+| **Varreduras puladas** no resumo | Enquanto uma leitura espera o timeout, os horários seguintes passam. Antes eles sumiam da conta. Agora: varreduras + falhas + puladas ≈ duração ÷ intervalo |
+
+O resumo do fim mostra tudo:
+
+```
+Resumo: 8 varreduras, 3 falhas de leitura, 9 varreduras puladas, 0 leituras descartadas
+Conexão: 1 reconexões, 0 tentativas falhas, 1 conexões zumbis fechadas
+```
+
+**Exercícios**
+
+1. **Queda longa:** com o coletor rodando, derrube o simulador por uns 60 s e suba de novo. No log, anote as esperas sorteadas e quanto tempo passou entre o simulador voltar e a mensagem "Conexão restabelecida". Esse atraso de retomada pode chegar ao teto.
+2. **Teto:** repita o exercício 1 com `--reconexao-max 5` e com `--reconexao-max 60`. Compare o atraso de retomada e o número de tentativas no log. Qual valor você proporia para a planta, e o que perguntaria ao time de automação antes de decidir?
+3. **Jitter:** rode dois coletores ao mesmo tempo (dois terminais, `--saida dados1` e `--saida dados2`), derrube o simulador e compare os horários das tentativas. Depois repita com `--jitter 0` nos dois. Com jitter, as tentativas se espalham; sem jitter, saem juntas.
+4. **Conexão zumbi:** com o coletor rodando, abra o Monitor de Recursos do Windows (`resmon`), ache o processo Python do simulador na aba CPU, clique com o botão direito e escolha "Suspender processo". A conexão continua aberta, mas ninguém responde. Veja as 3 falhas seguidas e o fechamento forçado, depois retome o processo.
+5. **A conta fecha:** num teste de 60 s com uma queda no meio, confira se varreduras + falhas de leitura + varreduras puladas ficam perto de 60.
+6. Leia `tests/test_resiliencia.py`. O relógio, o sorteio e o cliente Modbus são falsos, então o teste do backoff roda em milissegundos e dá sempre o mesmo resultado.
+7. **Para pensar:** durante uma queda, o JSONL fica com um **buraco** de horário. A alternativa é gravar, para cada horário perdido, uma linha `Bad` com motivo `BadNoCommunication` (o nome vem do OPC-UA). Qual das duas facilita mais calcular "% de dados válidos por hora" (P1, qualidade)? E qual gasta menos espaço?
+8. **Opcional:** o `leitor` (19/11) ainda usa o cliente pymodbus com a reconexão automática ligada **e** o laço próprio de reconexão. Troque-o para usar o `Reconectador`.
