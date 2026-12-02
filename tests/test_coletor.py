@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 from datetime import datetime, timedelta
 
 import pytest
@@ -194,3 +195,34 @@ def test_virada_do_dia_abre_arquivo_novo(tmp_path):
 def test_todo_diagnostico_tem_qualidade(diag):
     qualidade, _ = coletor.QUALIDADE_POR_DIAGNOSTICO[diag]
     assert qualidade in (coletor.GOOD, coletor.UNCERTAIN, coletor.BAD)
+
+
+# ---------------------------------------------------------------- status periódico
+def test_linha_status_mostra_total_e_diferenca_do_periodo():
+    anterior = {"varreduras": 10, "falhas_leitura": 2, "puladas": 0, "descartadas": 0}
+    atual = {"varreduras": 10, "falhas_leitura": 7, "puladas": 1, "descartadas": 0}
+    assert coletor.linha_status(atual, anterior, 11, 1000, "CLP fora há 5 s") == (
+        "10 varreduras (+0), 7 falhas (+5), 1 puladas (+1), 0 descartadas (+0)"
+        " | fila 11/1000 | CLP fora há 5 s"
+    )
+
+
+def test_status_aparece_no_log_durante_a_coleta(caplog):
+    caplog.set_level(logging.INFO, logger="coletor")
+    asyncio.run(
+        coletor.coletar(
+            leitor_falso([registradores()]), TAGS, DestinoMemoria(),
+            intervalo=0.02, espera_lote=0.05, duracao=0.5, status=0.1, situacao=lambda: "CLP teste",
+        )
+    )
+    status = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Status")]
+    assert len(status) >= 3  # apareceu antes do resumo final, várias vezes
+    assert all("| fila " in s and s.endswith("| CLP teste") for s in status)
+
+
+def test_sem_status_nao_ha_linha_de_status(caplog):
+    caplog.set_level(logging.INFO, logger="coletor")
+    asyncio.run(
+        coletor.coletar(leitor_falso([registradores()]), TAGS, DestinoMemoria(), intervalo=0.02, duracao=0.2)
+    )
+    assert not any(r.getMessage().startswith("Status") for r in caplog.records)

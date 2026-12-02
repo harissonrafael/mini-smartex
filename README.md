@@ -284,6 +284,14 @@ Resumo: 8 varreduras, 3 falhas de leitura, 9 varreduras puladas, 0 leituras desc
 Conexão: 1 reconexões, 0 tentativas falhas, 1 conexões zumbis fechadas
 ```
 
+**Status periódico:** em produção, o coletor quase nunca é encerrado, então os contadores também saem no log a cada 60 s (`--status`, `0` desliga). Cada linha traz o total e, entre parênteses, a diferença no período, mais a ocupação da fila e o estado da conexão:
+
+```
+Status (60 s): 58 varreduras (+0), 60 falhas (+58), 3 puladas (+3), 0 descartadas (+0) | fila 0/1000 | CLP fora há 47 s (5 tentativa(s) falha(s), próxima em 12 s)
+```
+
+`+0` varreduras já indica problema, e a fila enchendo avisa do destino lento antes de começarem os descartes. Nos exercícios, use `--status 5`.
+
 **Exercícios**
 
 1. **Queda longa:** com o coletor rodando, derrube o simulador por uns 60 s e suba de novo. No log, anote as esperas sorteadas e quanto tempo passou entre o simulador voltar e a mensagem "Conexão restabelecida". Esse atraso de retomada pode chegar ao teto.

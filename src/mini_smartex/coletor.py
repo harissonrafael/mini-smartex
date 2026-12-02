@@ -22,6 +22,7 @@ Uso:
     uv run coletor --duracao 30        # roda 30 s e sai sozinho
     uv run coletor --lote 100 --fila 2000
     uv run coletor --reconexao-min 1 --reconexao-max 30 --jitter 0.5
+    uv run coletor --status 5           # linha de status a cada 5 s (0 desliga)
 
 Resiliência (25/11): a conexão com o CLP é tratada por `LeitorModbus`, com
 backoff exponencial com teto e jitter (`resiliencia.py`) e detecção de conexão
@@ -37,6 +38,7 @@ import logging
 from dataclasses import asdict, dataclass
 from datetime import date, datetime
 from pathlib import Path
+from collections.abc import Callable
 from typing import Protocol
 
 from mini_smartex import codec, dicionario, mapa, tempo
@@ -171,6 +173,52 @@ class Contadores:
         # varreduras + falhas_leitura + puladas ≈ duração / intervalo.
         self.puladas = 0
 
+    def copia(self) -> dict[str, int]:
+        return dict(vars(self))
+
+
+# (atributo, rótulo) na ordem em que aparecem na linha de status
+CAMPOS_STATUS = [
+    ("varreduras", "varreduras"),
+    ("falhas_leitura", "falhas"),
+    ("puladas", "puladas"),
+    ("descartadas", "descartadas"),
+]
+
+
+def linha_status(
+    atual: dict[str, int],
+    anterior: dict[str, int],
+    fila_ocupada: int,
+    fila_max: int,
+    situacao: str | None = None,
+) -> str:
+    """Totais com a diferença do período: `58 varreduras (+58), 2 falhas (+2) | fila 11/1000`.
+
+    O total conta o histórico; a diferença conta o *agora* (`+0` varreduras já é
+    sinal de problema). A fila enchendo avisa do destino lento antes do descarte.
+    """
+    partes = [f"{atual[campo]} {rotulo} (+{atual[campo] - anterior[campo]})" for campo, rotulo in CAMPOS_STATUS]
+    texto = ", ".join(partes) + f" | fila {fila_ocupada}/{fila_max}"
+    return f"{texto} | {situacao}" if situacao else texto
+
+
+async def relatar(
+    contadores: Contadores,
+    fila: asyncio.Queue,
+    periodo: float,
+    situacao: Callable[[], str] | None = None,
+) -> None:
+    """A cada `periodo` s, escreve uma linha de status no log, sem precisar
+    encerrar o coletor. Em produção ele quase nunca é encerrado."""
+    anterior = contadores.copia()
+    while True:
+        await asyncio.sleep(periodo)
+        atual = contadores.copia()
+        texto = linha_status(atual, anterior, fila.qsize(), fila.maxsize, situacao() if situacao else None)
+        log.info("Status (%g s): %s", periodo, texto)
+        anterior = atual
+
 
 async def produzir(
     ler,  # async () -> dict[int, int] | None (None = falha de leitura)
@@ -244,12 +292,22 @@ async def coletar(
     espera_lote: float = 1.0,
     duracao: float | None = None,
     tempo_drenagem: float = 5.0,
+    status: float | None = None,
+    situacao: Callable[[], str] | None = None,
 ) -> Contadores:
-    """Roda produtor e consumidor até `duracao` acabar ou o Ctrl+C, e para limpo."""
+    """Roda produtor e consumidor até `duracao` acabar ou o Ctrl+C, e para limpo.
+
+    Com `status`, uma terceira tarefa escreve os contadores no log a cada
+    `status` s. `situacao` acrescenta um texto à linha (ex.: estado da conexão),
+    sem o `coletar` precisar conhecer o Modbus.
+    """
     fila: asyncio.Queue[Leitura] = asyncio.Queue(maxsize=tamanho_fila)
     contadores = Contadores()
     produtor = asyncio.create_task(produzir(ler, tags, fila, intervalo, contadores), name="produtor")
     consumidor = asyncio.create_task(consumir(fila, destino, tamanho_lote, espera_lote), name="consumidor")
+    tarefas = [produtor, consumidor]
+    if status:
+        tarefas.append(asyncio.create_task(relatar(contadores, fila, status, situacao), name="status"))
     try:
         if duracao is None:
             await produtor  # só termina por cancelamento (Ctrl+C) ou erro
@@ -265,8 +323,9 @@ async def coletar(
                 await fila.join()
         except TimeoutError:
             log.warning("Drenagem não terminou em %g s: %d leituras perdidas", tempo_drenagem, fila.qsize())
-        consumidor.cancel()
-        await asyncio.gather(produtor, consumidor, return_exceptions=True)
+        for tarefa in tarefas[1:]:  # consumidor e status
+            tarefa.cancel()
+        await asyncio.gather(*tarefas, return_exceptions=True)
         await destino.fechar()
         log.info(
             "Resumo: %d varreduras, %d falhas de leitura, %d varreduras puladas, %d leituras descartadas",
@@ -348,6 +407,15 @@ class LeitorModbus:
             self.reconectador.perdeu_conexao()
             self.falhas_seguidas = 0
 
+    def situacao(self) -> str:
+        """Estado da conexão para a linha de status."""
+        if not self.client.connected:
+            return self.reconectador.situacao()
+        texto = f"CLP conectado ({self.reconectador.reconexoes} reconexões, {self.conexoes_zumbis} zumbis)"
+        if self.falhas_seguidas:  # pode estar virando zumbi
+            texto += f", {self.falhas_seguidas} falha(s) seguida(s)"
+        return texto
+
 
 async def executar(args: argparse.Namespace) -> None:
     from pymodbus.client import AsyncModbusTcpClient
@@ -379,6 +447,8 @@ async def executar(args: argparse.Namespace) -> None:
             tamanho_fila=args.fila,
             tamanho_lote=args.lote,
             duracao=args.duracao,
+            status=args.status or None,
+            situacao=leitor.situacao,
         )
     finally:
         client.close()
@@ -402,6 +472,7 @@ def main() -> None:
     parser.add_argument("--reconexao-min", type=float, default=1.0, help="primeira espera do backoff (s)")
     parser.add_argument("--reconexao-max", type=float, default=30.0, help="teto do backoff (s)")
     parser.add_argument("--jitter", type=float, default=0.5, help="0 = sem sorteio; 1 = espera entre 0 e o valor")
+    parser.add_argument("--status", type=float, default=60.0, help="segundos entre linhas de status (0 desliga)")
     parser.add_argument("--dicionario", default=None)
     args = parser.parse_args()
 

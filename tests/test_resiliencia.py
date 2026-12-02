@@ -225,3 +225,27 @@ def test_leitura_lenta_conta_varreduras_puladas():
     total = contadores.varreduras + contadores.falhas_leitura + contadores.puladas
     assert contadores.puladas >= 6
     assert 8 <= total <= 12  # ~1,0 s / 0,1 s
+
+
+# ------------------------------------------------------------------ situação (linha de status)
+def test_reconectador_situacao_mostra_tempo_fora_e_proxima_tentativa():
+    relogio = Relogio()
+    conectar, _ = conexao_falsa([False])
+    r = Reconectador(conectar, Backoff(base=8, jitter=0), relogio)
+    asyncio.run(r.tentar())  # caiu em t=100, próxima em t=108
+    relogio.t = 103
+    assert r.situacao() == "CLP fora há 3 s (1 tentativa(s) falha(s), próxima em 5 s)"
+
+
+def test_leitor_situacao_conectado_e_com_falhas_seguidas():
+    leitor = montar_leitor(ClienteFalso([[10, 20], TimeoutError()]))
+    asyncio.run(leitor.ler())
+    assert leitor.situacao() == "CLP conectado (0 reconexões, 0 zumbis)"
+    asyncio.run(leitor.ler())
+    assert leitor.situacao().endswith(", 1 falha(s) seguida(s)")
+
+
+def test_leitor_situacao_sem_conexao_usa_o_reconectador():
+    leitor = montar_leitor(ClienteFalso([], conecta=False))
+    asyncio.run(leitor.ler())
+    assert leitor.situacao().startswith("CLP fora há")

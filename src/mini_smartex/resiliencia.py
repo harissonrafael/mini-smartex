@@ -87,6 +87,16 @@ class Reconectador:
         if self.caiu_em is None:
             self.caiu_em = self._relogio()
 
+    def situacao(self) -> str:
+        """Resumo da queda para a linha de status do coletor."""
+        agora = self._relogio()
+        fora = agora - self.caiu_em if self.caiu_em is not None else 0.0
+        proxima = max(0.0, self.proxima_tentativa - agora)
+        return (
+            f"CLP fora há {fora:.0f} s ({self.backoff.tentativas} tentativa(s) falha(s), "
+            f"próxima em {proxima:.0f} s)"
+        )
+
     async def tentar(self) -> bool:
         """Uma tentativa, se já for a hora. Devolve True se conectou."""
         agora = self._relogio()

@@ -222,5 +222,5 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
-# Saída do coletor (leituras em JSONL)
-dados/
+# Saída do coletor (leituras em JSONL); dados1/, dados2/... dos exercícios
+dados*/
