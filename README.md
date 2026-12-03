@@ -123,13 +123,14 @@ Registro central das dúvidas que surgem nas atividades e das definições adota
 | # | Surgiu em | Data | Pergunta | Status | Resposta |
 |---|---|---|---|---|---|
 | P01 | 23/11 · OPC-UA, exercício 6 | 23/11 | Para ler OPC-UA de um CLP real, a coluna de NodeId seria `ns=<i>;s=...`? O índice do namespace pode ser fixo? | Respondida | 23/11: não. O índice muda entre servidores e reinícios; a URI não. Virou a D04 |
-| P02 | 24/11 · coletor v1, exercício 7 | 02/12 | O `ts` é a hora do coletor. E se o coletor ficar 10 minutos sem conseguir gravar? | Aberta | Tema de 26/11 (store-and-forward) |
-| P03 | 24/11 · coletor v1, resultado do exercício 4 | 02/12 | Com a fila cheia, o descarte é por leitura e sobram varreduras pela metade (2 ou 10 de 11 tags). Descartar a varredura inteira ou não descartar e guardar em disco? | Aberta | Tema de 26/11 (store-and-forward) |
+| P02 | 24/11 · coletor v1, exercício 7 | 02/12 | O `ts` é a hora do coletor. E se o coletor ficar 10 minutos sem conseguir gravar? | Respondida | 02/12 (26/11): as leituras ficam no buffer local (SQLite) e são enviadas quando o destino volta. O `ts` continua sendo a hora da coleta (D03): o dado chega **atrasado**, mas com o horário certo. Tratar dado atrasado (*late data*) é tema da carga incremental no P1. Viraram a D12 e a D13 |
+| P03 | 24/11 · coletor v1, resultado do exercício 4 | 02/12 | Com a fila cheia, o descarte é por leitura e sobram varreduras pela metade (2 ou 10 de 11 tags). Descartar a varredura inteira ou não descartar e guardar em disco? | Respondida | 02/12 (26/11): não descartar. Com o buffer, a fila em memória não enche por causa do destino; o descarte só volta se o buffer passar do limite (D14) |
 | P04 | 25/11 · resiliência, exercício 2 | 02/12 | Qual teto de backoff propor para a planta? O que perguntar ao time de automação antes de decidir? | Aberta | Aguarda a sua resposta |
 | P05 | 25/11 · resiliência, exercício 7 | 02/12 | Numa queda, deixar um buraco de horário no dado ou gravar uma linha `Bad`/`BadNoCommunication` por horário perdido? Qual facilita o "% de dados válidos por hora" e qual gasta menos espaço? | Aberta | Aguarda a sua resposta; pesa no P1 (qualidade) |
 | P06 | 25/11 · resiliência, resultado do exercício 3 | 02/12 | O jitter espalha as tentativas, mas um coletor ficou até 30 s a mais sem dados depois de o CLP voltar. Quanto atraso de retomada é aceitável? | Aberta | Liga com a P04 e com a meta de latência < 5 s do documento |
 | P07 | 25/11 · resiliência, exercício 8 | 02/12 | O `leitor` (19/11) tem duas reconexões disputando a conexão: a do pymodbus e a própria. Vale migrar para o `Reconectador`? | Aberta (opcional) | Fica para depois; o coletor já usa a política nova |
 | P08 | 25/11 · resiliência, exercício 4 | 02/12 | Com o simulador suspenso, a reconexão "funciona" (o Windows aceita a conexão na fila do socket mesmo com o processo parado), as leituras voltam a dar timeout e o ciclo se repete sem o backoff crescer. Como mudar o `Reconectador` para só considerar a conexão de volta depois da primeira **leitura** bem-sucedida? | Aberta | — |
+| P09 | 26/11 · store-and-forward, exercício 8 | 02/12 | Quanto tempo de destino fora o buffer precisa aguentar (disco do coletor)? Ao encher, descartar as leituras mais antigas ou as mais novas? | Aberta | Define o limite da D14; vale levar ao time |
 
 ### Decisões
 
@@ -146,6 +147,9 @@ Registro central das dúvidas que surgem nas atividades e das definições adota
 | D09 | 25/11 · resiliência | 02/12 | A reconexão automática e os retries do pymodbus ficam desligados; a política fica no `Reconectador` | Duas políticas disputando a conexão confundem a análise; aqui há log, contadores e testes | Adotada |
 | D10 | 25/11 · resiliência | 02/12 | Backoff exponencial de 1 s a 30 s, com jitter de 0,5 | Ponto de partida; o teto real depende da P04 | Provisória |
 | D11 | 25/11 · ajuste seu no `Reconectador` | 02/12 | A conexão roda em segundo plano, e o produtor espera no máximo 50 ms por ela | No Windows, uma conexão recusada leva ~2 s, e o produtor perderia horários | Adotada |
+| D12 | 26/11 · store-and-forward | 02/12 | Entre o coletor e o destino há um buffer local em SQLite (WAL, `synchronous=NORMAL`); um encaminhador envia na ordem de chegada, com backoff | O destino pode cair sem perder leituras, inclusive com o coletor reiniciado | Adotada |
+| D13 | 26/11 · store-and-forward | 02/12 | Entrega **pelo menos uma vez**: o buffer só apaga depois de o destino aceitar; o destino descarta repetições pelo `id` | Exatamente uma vez exigiria transação entre o buffer e o destino; idempotência pelo `id` é mais simples e robusta | Adotada |
+| D14 | 26/11 · store-and-forward | 02/12 | Buffer de até 1 milhão de leituras (~1 dia), descartando as mais antigas | Ponto de partida; o limite real depende da P09 | Provisória |
 
 ## Atividades de 19/11: tipos de dados no Modbus
 
@@ -362,3 +366,63 @@ Status (60 s): 58 varreduras (+0), 60 falhas (+58), 3 puladas (+3), 0 descartada
 | 5. A conta fecha | Teste de 58 s, já com a conexão em segundo plano: 46 varreduras e um buraco de 14 s, ou seja, cerca de 60 horários |
 
 O exercício 3 mostra os dois lados do jitter. Ele espalha as tentativas, que é o objetivo, mas um dos coletores ficou até 30 s a mais sem dados depois de o simulador voltar. O custo do jitter é o atraso de retomada, limitado pelo teto. (→ P06)
+
+## Atividades de 26/11: store-and-forward (buffer local em SQLite)
+
+Até 25/11, se o destino caísse ou ficasse lento, a fila em memória enchia e as leituras eram **descartadas**. Agora, por padrão, o coletor passa as leituras por um **buffer local em SQLite** antes do destino:
+
+```
+produtor → fila em memória → consumidor → BUFFER (buffer/coletor.sqlite)
+                                              │
+                                encaminhador ─┘→ destino (JSONL hoje; RabbitMQ no P1)
+```
+
+```bash
+uv run simulador                               # terminal 1
+uv run coletor --status 5                      # terminal 2: com buffer (padrão)
+uv run coletor --status 5 --destino-fora-se FORA   # o destino "cai" enquanto o arquivo FORA existir
+uv run coletor --sem-buffer                    # como em 25/11, para comparar
+uv run conferir                                # confere os JSONL de ./dados (novo)
+```
+
+No Git Bash, `touch FORA` derruba o destino e `rm FORA` traz de volta. O `conferir` mostra leituras, varreduras, **duplicadas**, **fora de ordem**, **buracos** e qualidade de cada arquivo. É a conferência que fizemos à mão nos exercícios anteriores.
+
+**Decisões de projeto (e por quê)**
+
+| Decisão | Por quê |
+|---|---|
+| O consumidor grava no **disco local**; uma tarefa separada (o **encaminhador**) envia ao destino | O disco local está sempre lá. Se o destino cair, a fila em memória não enche e nada é descartado (resolve a P03) |
+| **SQLite** em modo WAL, `synchronous=NORMAL` | Arquivo único, transacional e já vem com o Python. Sobrevive à queda do processo; numa queda de energia, pode perder só a última transação |
+| O encaminhador lê **na ordem de chegada** e só apaga do buffer **depois** de o destino aceitar | Se o processo morrer entre "o destino gravou" e "o buffer apagou", o lote é reenviado. A entrega é **pelo menos uma vez**: o destino precisa descartar a repetição pelo `id` (no Postgres, `ON CONFLICT DO NOTHING`) |
+| `id` único no buffer (`INSERT OR IGNORE`) | A mesma leitura não entra duas vezes no buffer |
+| Destino fora → o mesmo `Backoff` de 25/11 | Não martela um destino caído; os parâmetros são os mesmos do CLP (`--reconexao-min/max`, `--jitter`) |
+| O buffer **sobrevive a um reinício** | Na próxima execução, o encaminhador envia primeiro o que ficou ("Buffer com N leituras de uma execução anterior") |
+| Limite de 1 milhão de leituras (`--buffer-max`, ~1 dia de 11 tags a 1 s), descartando as **mais antigas** | O disco do coletor é finito. O limite certo depende de quanto tempo o destino pode ficar fora (→ P09) |
+| Na parada, até 5 s para esvaziar o buffer, **mesmo com o destino fora** | O destino pode voltar dentro do prazo. O que não sair fica no disco para a próxima execução |
+| Sem buffer (`--sem-buffer`), um lote recusado pelo destino aparece como **perdidas** no resumo | Antes, a exceção matava o consumidor em silêncio, e a fila enchia sem aviso |
+
+A linha de status ganhou o buffer:
+
+```
+Status (5 s): 16 varreduras (+5), 0 falhas (+0), 0 puladas (+0), 0 descartadas (+0) | fila 0/1000 | CLP conectado (0 reconexões, 0 zumbis) | buffer 132 pendentes, 33 encaminhadas (destino fora)
+```
+
+**Exercícios**
+
+1. **Destino fora:** rode o simulador e `uv run coletor --status 5 --destino-fora-se FORA`. Com ele rodando, `touch FORA`, espere uns 30 s e `rm FORA`. Acompanhe o buffer crescer e esvaziar na linha de status. Depois rode `uv run conferir`: o arquivo deve ter **0 buracos** e **0 duplicadas**.
+2. **Sem buffer:** repita o exercício 1 com `--sem-buffer`. Compare as "perdidas" no resumo e os buracos no `conferir`.
+3. **Reinício:** `touch FORA`, rode o coletor por 20 s e pare com Ctrl+C. Ele espera até 5 s e avisa quantas leituras "ficaram no buffer". Faça `rm FORA` e rode de novo: a primeira linha do log mostra o que veio da execução anterior. No `conferir`, o único buraco deve ser o intervalo entre as duas execuções.
+4. **Queda sem parada limpa.** Simula o coletor morrendo de repente (queda de energia, travamento, processo encerrado pelo sistema). Ao contrário do Ctrl+C, nenhum código de saída roda: o coletor não espera o buffer esvaziar e não escreve o resumo.
+
+   1. **Prepare:** com o simulador rodando, deixe o destino fora e comece com o buffer vazio. Confira que não há outro coletor rodando.
+   2. **Colete:** rode o coletor com a linha de status ligada e espere uns 20 s, até ver o buffer crescendo.
+   3. **Derrube à força:** encerre o processo do coletor de forma forçada, sem dar chance de ele reagir, e anote a hora exata. O log deve parar no meio, sem o resumo final.
+   4. **Veja o que sobreviveu:** antes de rodar de novo, olhe no buffer quantas leituras ficaram e o horário da última.
+   5. **Retome:** traga o destino de volta e rode o coletor de novo. Ele deve começar encaminhando o que ficou da execução anterior.
+   6. **Confira:** verifique os arquivos de saída. O esperado é nenhuma duplicada, nada fora de ordem e um único buraco, entre a última leitura que sobreviveu e o reinício.
+
+   **O que foi perdido?** Compare a hora da queda com a última leitura que estava no buffer. O que foi lido nesse intervalo ainda estava em memória (na fila ou no lote do consumidor) e se perdeu: menos de ~1 s, no máximo uma ou duas varreduras. Tudo o que chegou ao disco sobreviveu. O buraco nos arquivos, sozinho, não separa "perdido na queda" de "coletor parado": só a comparação dos horários mostra.
+5. **Olhe dentro do buffer:** com o destino fora, abra `buffer/coletor.sqlite` no DBeaver (conexão SQLite) e rode `SELECT COUNT(*), MIN(seq), MAX(seq) FROM pendente;` algumas vezes. Veja também a coluna `dado`: é o mesmo JSON do arquivo final.
+6. **Destino lento, de novo:** repita o exercício 4 de 24/11 (`await asyncio.sleep(2)` em `DestinoJsonl.gravar`, `--fila 50 --lote 10`), agora com o buffer. Compare as descartadas e o tamanho do buffer. Depois desfaça.
+7. Leia `tests/test_buffer_local.py`, principalmente `test_pelo_menos_uma_vez_pode_duplicar`: o destino grava, a confirmação se perde, e o lote chega duas vezes com o mesmo `id`.
+8. **Para pensar:** quanto tempo de destino fora o buffer precisa aguentar? E, ao encher, é melhor descartar as leituras mais antigas (como hoje) ou as mais novas? (→ P09)

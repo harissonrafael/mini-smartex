@@ -15,6 +15,7 @@ simulador = "mini_smartex.simulador:main"
 leitor = "mini_smartex.leitor:main"
 leitor-opcua = "mini_smartex.leitor_opcua:main"
 coletor = "mini_smartex.coletor:main"
+conferir = "mini_smartex.conferir:main"
 
 [dependency-groups]
 dev = [

@@ -23,6 +23,12 @@ Uso:
     uv run coletor --lote 100 --fila 2000
     uv run coletor --reconexao-min 1 --reconexao-max 30 --jitter 0.5
     uv run coletor --status 5           # linha de status a cada 5 s (0 desliga)
+    uv run coletor --destino-fora-se FORA   # destino "cai" enquanto o arquivo FORA existir
+
+Store-and-forward (26/11): por padrão as leituras passam por um buffer local em
+SQLite (`buffer_local.py`, arquivo `buffer/coletor.sqlite`) antes do destino.
+Se o destino cair, nada é descartado: o buffer guarda e reenvia depois, mesmo
+depois de reiniciar o coletor. `--sem-buffer` volta ao comportamento de 24/11.
 
 Resiliência (25/11): a conexão com o CLP é tratada por `LeitorModbus`, com
 backoff exponencial com teto e jitter (`resiliencia.py`) e detecção de conexão
@@ -42,6 +48,7 @@ from collections.abc import Callable
 from typing import Protocol
 
 from mini_smartex import codec, dicionario, mapa, tempo
+from mini_smartex.buffer_local import BufferSqlite, DestinoComFalhaSimulada, StoreAndForward
 from mini_smartex.resiliencia import Backoff, Reconectador
 
 log = logging.getLogger("coletor")
@@ -81,6 +88,13 @@ class Leitura:
         dados = asdict(self)
         dados["ts"] = self.ts.isoformat()
         return json.dumps(dados, ensure_ascii=False)
+
+    @classmethod
+    def de_json(cls, texto: str) -> Leitura:
+        """Volta de `para_json` (usado pelo buffer local do store-and-forward)."""
+        dados = json.loads(texto)
+        dados["ts"] = datetime.fromisoformat(dados["ts"])
+        return cls(**dados)
 
 
 def montar_leituras(
@@ -172,6 +186,8 @@ class Contadores:
         # demorou (ex.: esperando um timeout). Com eles a conta fecha:
         # varreduras + falhas_leitura + puladas ≈ duração / intervalo.
         self.puladas = 0
+        # Lotes que o destino recusou sem buffer no meio (--sem-buffer): perdidos.
+        self.perdidas = 0
 
     def copia(self) -> dict[str, int]:
         return dict(vars(self))
@@ -199,6 +215,8 @@ def linha_status(
     sinal de problema). A fila enchendo avisa do destino lento antes do descarte.
     """
     partes = [f"{atual[campo]} {rotulo} (+{atual[campo] - anterior[campo]})" for campo, rotulo in CAMPOS_STATUS]
+    if atual.get("perdidas"):  # só aparece se houver: sem buffer e com o destino recusando
+        partes.append(f"{atual['perdidas']} perdidas (+{atual['perdidas'] - anterior.get('perdidas', 0)})")
     texto = ", ".join(partes) + f" | fila {fila_ocupada}/{fila_max}"
     return f"{texto} | {situacao}" if situacao else texto
 
@@ -260,7 +278,11 @@ async def produzir(
 
 
 async def consumir(
-    fila: asyncio.Queue[Leitura], destino: Destino, tamanho_lote: int, espera_max: float
+    fila: asyncio.Queue[Leitura],
+    destino: Destino,
+    tamanho_lote: int,
+    espera_max: float,
+    contadores: Contadores | None = None,
 ) -> None:
     """Junta até `tamanho_lote` leituras (ou o que chegar em `espera_max` s) e grava."""
     while True:
@@ -273,6 +295,13 @@ async def consumir(
             pass  # o lote fecha com o que chegou até aqui
         try:
             await destino.gravar(lote)
+        except Exception as erro:
+            # Sem buffer no meio, um lote recusado pelo destino é perdido. Com o
+            # store-and-forward (26/11) isso não acontece: o "destino" é o disco local.
+            # Antes, a exceção matava o consumidor em silêncio e a fila enchia.
+            if contadores is not None:
+                contadores.perdidas += len(lote)
+            log.error("Destino recusou um lote de %d leituras (perdido): %r", len(lote), erro)
         finally:
             for _ in lote:
                 fila.task_done()
@@ -304,7 +333,7 @@ async def coletar(
     fila: asyncio.Queue[Leitura] = asyncio.Queue(maxsize=tamanho_fila)
     contadores = Contadores()
     produtor = asyncio.create_task(produzir(ler, tags, fila, intervalo, contadores), name="produtor")
-    consumidor = asyncio.create_task(consumir(fila, destino, tamanho_lote, espera_lote), name="consumidor")
+    consumidor = asyncio.create_task(consumir(fila, destino, tamanho_lote, espera_lote, contadores), name="consumidor")
     tarefas = [produtor, consumidor]
     if status:
         tarefas.append(asyncio.create_task(relatar(contadores, fila, status, situacao), name="status"))
@@ -328,11 +357,13 @@ async def coletar(
         await asyncio.gather(*tarefas, return_exceptions=True)
         await destino.fechar()
         log.info(
-            "Resumo: %d varreduras, %d falhas de leitura, %d varreduras puladas, %d leituras descartadas",
+            "Resumo: %d varreduras, %d falhas de leitura, %d varreduras puladas, "
+            "%d leituras descartadas, %d perdidas no destino",
             contadores.varreduras,
             contadores.falhas_leitura,
             contadores.puladas,
             contadores.descartadas,
+            contadores.perdidas,
         )
     return contadores
 
@@ -438,8 +469,34 @@ async def executar(args: argparse.Namespace) -> None:
     reconectador = Reconectador(client.connect, backoff)
     leitor = LeitorModbus(client, reconectador, inicio, quantidade)
 
-    destino = DestinoJsonl(Path(args.saida))
-    log.info("Coletando %d tags a cada %g s -> %s (Ctrl+C para parar)", len(tags), args.intervalo, args.saida)
+    destino_final: Destino = DestinoJsonl(Path(args.saida))
+    if args.destino_fora_se:
+        destino_final = DestinoComFalhaSimulada(destino_final, Path(args.destino_fora_se))
+    saf: StoreAndForward | None = None
+    if args.sem_buffer:
+        destino: Destino = destino_final
+    else:
+        buffer = BufferSqlite(Path(args.buffer), maximo=args.buffer_max)
+        saf = StoreAndForward(
+            buffer,
+            destino_final,
+            Leitura.de_json,
+            Backoff(base=args.reconexao_min, teto=args.reconexao_max, jitter=args.jitter),
+        )
+        saf.iniciar()  # já envia o que sobrou de uma execução anterior
+        destino = saf
+
+    def situacao() -> str:
+        texto = leitor.situacao()
+        return f"{texto} | {saf.situacao()}" if saf else texto
+
+    log.info(
+        "Coletando %d tags a cada %g s -> %s%s (Ctrl+C para parar)",
+        len(tags),
+        args.intervalo,
+        args.saida,
+        "" if args.sem_buffer else f" via buffer {args.buffer}",
+    )
     try:
         await coletar(
             leitor.ler,
@@ -450,7 +507,7 @@ async def executar(args: argparse.Namespace) -> None:
             tamanho_lote=args.lote,
             duracao=args.duracao,
             status=args.status or None,
-            situacao=leitor.situacao,
+            situacao=situacao,
         )
     finally:
         await reconectador.encerrar()
@@ -476,6 +533,10 @@ def main() -> None:
     parser.add_argument("--reconexao-max", type=float, default=30.0, help="teto do backoff (s)")
     parser.add_argument("--jitter", type=float, default=0.5, help="0 = sem sorteio; 1 = espera entre 0 e o valor")
     parser.add_argument("--status", type=float, default=60.0, help="segundos entre linhas de status (0 desliga)")
+    parser.add_argument("--buffer", default="buffer/coletor.sqlite", help="arquivo SQLite do store-and-forward")
+    parser.add_argument("--buffer-max", type=int, default=1_000_000, help="leituras no buffer antes de descartar as mais antigas")
+    parser.add_argument("--sem-buffer", action="store_true", help="grava direto no destino, como em 24/11")
+    parser.add_argument("--destino-fora-se", default=None, help="simula o destino fora enquanto este arquivo existir")
     parser.add_argument("--dicionario", default=None)
     args = parser.parse_args()
 

@@ -224,3 +224,5 @@ __marimo__/
 
 # Saída do coletor (leituras em JSONL); dados1/, dados2/... dos exercícios
 dados*/
+buffer/
+FORA
