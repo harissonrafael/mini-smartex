@@ -2,7 +2,17 @@
 
 Versão de estudo, em escala reduzida, do pipeline de dados do projeto SMARTEX (extrusão de cabos, MPT Cable). O plano completo está em `../../../docs/plano-de-estudos.md`, seção 8.
 
-Etapas feitas: **simulador da extrusora v1** (19/11), **sinal analógico 4–20 mA** (20/11), **OPC-UA com StatusCode e timestamps** (23/11) e **coletor v1 com asyncio produtor/consumidor** (24/11).
+**Etapas feitas**
+
+| Atividade | Feita em | Etapa | Seção |
+|---|---|---|---|
+| 19/11 | 19/11 | Simulador da extrusora v1 e tipos de dados no Modbus | [Atividades de 19/11](#atividades-de-1911-tipos-de-dados-no-modbus) |
+| 20/11 | 19/11 e 23/11 | Sinal analógico 4–20 mA (NAMUR NE43, fio rompido e curto em 19/11; convenção Siemens em 23/11) | [Atividades de 20/11](#atividades-de-2011-sinal-analógico-420-ma) |
+| 23/11 | 23/11 | OPC-UA com StatusCode e timestamps | [Atividades de 23/11](#atividades-de-2311-opc-ua-em-produção) |
+| 24/11 | 02/12 | Coletor v1 com asyncio produtor/consumidor | [Atividades de 24/11](#atividades-de-2411-coletor-v1-asyncio-produtorconsumidor) |
+| 25/11 | 02/12 | Resiliência: backoff com teto e jitter, conexão zumbi e status periódico | [Atividades de 25/11](#atividades-de-2511-resiliência-backoff-com-jitter-e-conexão-zumbi) |
+
+Dúvidas em aberto e decisões já tomadas ficam centralizadas em [Perguntas e decisões](#perguntas-e-decisões).
 
 ## Como rodar
 
@@ -98,6 +108,45 @@ O **dicionário é a fonte única da verdade**: o simulador e o leitor usam o me
 
 Os registradores 8–9 e 15–19 ficam vagos e são lidos como 0. Num CLP real também há buracos assim, e ler o bloco inteiro ainda compensa.
 
+## Perguntas e decisões
+
+Registro central das dúvidas que surgem nas atividades e das definições adotadas no mini-SMARTEX. Cada item guarda **onde** surgiu (atividade e exercício) e **quando** (data real em que apareceu, que pode ser diferente da data planejada da atividade).
+
+**Como usar**
+- Dúvida nova: acrescente uma linha em *Perguntas* com o próximo número (`P08`, `P09`...), a origem, a data e o status `Aberta`. No exercício onde ela surgiu, deixe a referência `(→ P08)`.
+- Respondida: mude o status para `Respondida` e escreva a resposta com a data. Se a resposta virar regra do projeto, crie também uma linha em *Decisões*.
+- Decisões com `D` (`D01`, `D02`...). Uma decisão que depende do cliente fica como `Hipótese` até o alinhamento.
+- As perguntas para o **cliente** ficam na seção 7 do `docs/plano-de-estudos.md` (pauta do alinhamento). Aqui ficam as perguntas de estudo e de projeto.
+
+### Perguntas
+
+| # | Surgiu em | Data | Pergunta | Status | Resposta |
+|---|---|---|---|---|---|
+| P01 | 23/11 · OPC-UA, exercício 6 | 23/11 | Para ler OPC-UA de um CLP real, a coluna de NodeId seria `ns=<i>;s=...`? O índice do namespace pode ser fixo? | Respondida | 23/11: não. O índice muda entre servidores e reinícios; a URI não. Virou a D04 |
+| P02 | 24/11 · coletor v1, exercício 7 | 02/12 | O `ts` é a hora do coletor. E se o coletor ficar 10 minutos sem conseguir gravar? | Aberta | Tema de 26/11 (store-and-forward) |
+| P03 | 24/11 · coletor v1, resultado do exercício 4 | 02/12 | Com a fila cheia, o descarte é por leitura e sobram varreduras pela metade (2 ou 10 de 11 tags). Descartar a varredura inteira ou não descartar e guardar em disco? | Aberta | Tema de 26/11 (store-and-forward) |
+| P04 | 25/11 · resiliência, exercício 2 | 02/12 | Qual teto de backoff propor para a planta? O que perguntar ao time de automação antes de decidir? | Aberta | Aguarda a sua resposta |
+| P05 | 25/11 · resiliência, exercício 7 | 02/12 | Numa queda, deixar um buraco de horário no dado ou gravar uma linha `Bad`/`BadNoCommunication` por horário perdido? Qual facilita o "% de dados válidos por hora" e qual gasta menos espaço? | Aberta | Aguarda a sua resposta; pesa no P1 (qualidade) |
+| P06 | 25/11 · resiliência, resultado do exercício 3 | 02/12 | O jitter espalha as tentativas, mas um coletor ficou até 30 s a mais sem dados depois de o CLP voltar. Quanto atraso de retomada é aceitável? | Aberta | Liga com a P04 e com a meta de latência < 5 s do documento |
+| P07 | 25/11 · resiliência, exercício 8 | 02/12 | O `leitor` (19/11) tem duas reconexões disputando a conexão: a do pymodbus e a própria. Vale migrar para o `Reconectador`? | Aberta (opcional) | Fica para depois; o coletor já usa a política nova |
+| P08 | 25/11 · resiliência, exercício 4 | 02/12 | Com o simulador suspenso, a reconexão "funciona" (o Windows aceita a conexão na fila do socket mesmo com o processo parado), as leituras voltam a dar timeout e o ciclo se repete sem o backoff crescer. Como mudar o `Reconectador` para só considerar a conexão de volta depois da primeira **leitura** bem-sucedida? | Aberta | — |
+
+### Decisões
+
+| # | Surgiu em | Data | Decisão | Por quê | Status |
+|---|---|---|---|---|---|
+| D01 | 18/11 · dicionário de dados | 18/11 | O `docs/dicionario-de-dados.csv` é a fonte única: simulador, leitores, coletor e a DAG do Airflow leem dele | Um endereço ou escala muda num lugar só | Adotada |
+| D02 | 19/11 · ajuste seu no simulador e no leitor | 19/11 | Todo timestamp é *timezone-aware*, num fuso único configurável (`tempo.FUSO`, hoje `America/Sao_Paulo`); no Postgres, `timestamptz` | Horário "solto" vira ambiguidade na troca de fuso e no horário de verão | Adotada |
+| D03 | 23/11 · OPC-UA | 23/11 | O coletor carimba o `ts` com o próprio relógio; o `SourceTimestamp` do OPC-UA vai numa coluna à parte (`ts_fonte`) | Sem garantia de NTP no CLP, o relógio do coletor é o único confiável | Hipótese (relógios, seção 7 do plano) |
+| D04 | 23/11 · OPC-UA, P01 | 23/11 | Endereço OPC-UA no dicionário sempre pela URI do namespace (`nsu=<URI>;s=<id>`), resolvida para o índice a cada conexão | O índice `ns=` muda entre servidores; a URI não | Adotada |
+| D05 | 23/11 · OPC-UA | 23/11 | Qualidade: Good entra normal; Uncertain entra com flag; Bad entra com valor nulo e fica fora dos cálculos | Registrar a ocorrência sem contaminar médias | Adotada |
+| D06 | 24/11 · coletor v1 | 02/12 | Leituras Modbus usam os nomes de qualidade do OPC-UA (`Good`, `Uncertain`, `Bad` + motivo, ex.: `BadSensorFailure` pelo NAMUR NE43) | As duas fontes chegam ao banco no mesmo formato | Adotada |
+| D07 | 24/11 · coletor v1 | 02/12 | Leitura no formato longo, com `id = tag@timestamp` | Mesmo formato da tabela `leitura`; o `id` é a base para gravar sem duplicar | Adotada |
+| D08 | 24/11 · ajuste seu no `DestinoJsonl` | 02/12 | Um arquivo JSONL por execução, com nome pela hora da primeira leitura e arquivo novo na virada do dia | Execuções diferentes não se misturam; um arquivo nunca tem mais de um dia | Adotada |
+| D09 | 25/11 · resiliência | 02/12 | A reconexão automática e os retries do pymodbus ficam desligados; a política fica no `Reconectador` | Duas políticas disputando a conexão confundem a análise; aqui há log, contadores e testes | Adotada |
+| D10 | 25/11 · resiliência | 02/12 | Backoff exponencial de 1 s a 30 s, com jitter de 0,5 | Ponto de partida; o teto real depende da P04 | Provisória |
+| D11 | 25/11 · ajuste seu no `Reconectador` | 02/12 | A conexão roda em segundo plano, e o produtor espera no máximo 50 ms por ela | No Windows, uma conexão recusada leva ~2 s, e o produtor perderia horários | Adotada |
+
 ## Atividades de 19/11: tipos de dados no Modbus
 
 1. **Rode simulador e leitor** e compare o log do simulador com a tabela do leitor. Os valores precisam bater.
@@ -168,7 +217,7 @@ Com StatusCode Bad, a especificação (Parte 4, §7.7.1) manda o servidor entreg
 3. **Relógio sem NTP:** rode `uv run simulador --desvio-relogio 90`. O `Δ ms` fica em −90000: a fonte está 90 s adiantada. Se o coletor gravasse o SourceTimestamp, as leituras iriam para o futuro, e cruzá-las com outra fonte daria errado. É a hipótese "Relógios" do plano (§7): sem NTP garantido, o coletor carimba a própria hora e guarda o SourceTimestamp numa coluna à parte, para auditoria.
 4. Rode `uv run leitor-opcua --assinatura`. Os bits de falha não aparecem a cada segundo: o servidor só notifica quando o valor ou o StatusCode mudam (`DataChangeTrigger StatusValue`). Em 11 tags, quantas notificações chegam por segundo? Compare com o polling, que lê as 11 sempre.
 5. Derrube o simulador com o `leitor-opcua --assinatura` rodando. O leitor recebe `BadShutdown` na assinatura, avisa a queda e recria a assinatura quando o simulador volta.
-6. **Para pensar:** o dicionário só tinha endereços Modbus (`HR 0–1`). Para o coletor ler OPC-UA de um CLP real, ele precisa de uma coluna de NodeId. Ele seria `ns=<i>;s=...`? E o índice do namespace pode ser fixo? *Resolvido em 23/11,* veja abaixo.
+6. **Para pensar:** o dicionário só tinha endereços Modbus (`HR 0–1`). Para o coletor ler OPC-UA de um CLP real, ele precisa de uma coluna de NodeId. Ele seria `ns=<i>;s=...`? E o índice do namespace pode ser fixo? *Resolvido em 23/11,* veja abaixo. (→ P01)
 
 **Resposta do exercício 6: a coluna `endereco_opcua`**
 
@@ -239,7 +288,7 @@ Cada linha do JSONL é uma leitura no formato **longo**, o mesmo da tabela `leit
 4. **Destino lento:** em `DestinoJsonl.gravar`, acrescente `await asyncio.sleep(2)` e rode com `--fila 50 --lote 10`. Veja o aviso "Fila cheia" e o total de descartadas no resumo, e confirme que as varreduras continuaram no ritmo. Depois desfaça a mudança.
 5. **Ritmo fixo × `sleep` simples:** troque o fim de `produzir` por um `await asyncio.sleep(intervalo)` e compare quantas varreduras saem em 60 s, com o simulador rodando. Depois desfaça.
 6. Leia `tests/test_coletor.py`: os testes cobrem lotes, parada limpa, falha de leitura, destino lento e ritmo, todos sem rede.
-7. **Para pensar:** o `ts` é a hora do coletor. E se o coletor ficar 10 minutos sem conseguir gravar? A resposta é o store-and-forward (26/11).
+7. **Para pensar:** o `ts` é a hora do coletor. E se o coletor ficar 10 minutos sem conseguir gravar? A resposta é o store-and-forward (26/11). (→ P02)
 
 **Resultados (02/12)**, medidos nos arquivos de `dados/`:
 
@@ -252,7 +301,7 @@ Cada linha do JSONL é uma leitura no formato **longo**, o mesmo da tabela `leit
 | 5. `sleep` simples | Intervalo médio de 1,0095 s contra 1,0004 s da taxa fixa: perto de 0,9 % a menos, ou cerca de 800 varreduras perdidas por dia |
 
 Dois pontos para levar adiante:
-- **No exercício 4 sobraram varreduras incompletas** (2 ou 10 tags em vez de 11): o descarte é por leitura, então a fila enche no meio de uma varredura. Para análise isso atrapalha, porque um "retrato" da máquina fica pela metade. Alternativas: descartar a varredura inteira ou, melhor, não descartar e guardar em disco (store-and-forward, 26/11).
+- **No exercício 4 sobraram varreduras incompletas** (2 ou 10 tags em vez de 11): o descarte é por leitura, então a fila enche no meio de uma varredura. Para análise isso atrapalha, porque um "retrato" da máquina fica pela metade. Alternativas: descartar a varredura inteira ou, melhor, não descartar e guardar em disco (store-and-forward, 26/11). (→ P03)
 - **Um arquivo por execução:** `DestinoJsonl` passou a nomear o arquivo pela hora da primeira leitura (`leituras-AAAA-MM-DDTHH-MM-SS.jsonl`), com arquivo novo na virada do dia. Execuções diferentes não se misturam, e os testes cobrem os dois casos.
 
 ## Atividades de 25/11: resiliência (backoff com jitter e conexão zumbi)
@@ -295,10 +344,21 @@ Status (60 s): 58 varreduras (+0), 60 falhas (+58), 3 puladas (+3), 0 descartada
 **Exercícios**
 
 1. **Queda longa:** com o coletor rodando, derrube o simulador por uns 60 s e suba de novo. No log, anote as esperas sorteadas e quanto tempo passou entre o simulador voltar e a mensagem "Conexão restabelecida". Esse atraso de retomada pode chegar ao teto.
-2. **Teto:** repita o exercício 1 com `--reconexao-max 5` e com `--reconexao-max 60`. Compare o atraso de retomada e o número de tentativas no log. Qual valor você proporia para a planta, e o que perguntaria ao time de automação antes de decidir?
+2. **Teto:** repita o exercício 1 com `--reconexao-max 5` e com `--reconexao-max 60`. Compare o atraso de retomada e o número de tentativas no log. Qual valor você proporia para a planta, e o que perguntaria ao time de automação antes de decidir? (→ P04)
 3. **Jitter:** rode dois coletores ao mesmo tempo (dois terminais, `--saida dados1` e `--saida dados2`), derrube o simulador e compare os horários das tentativas. Depois repita com `--jitter 0` nos dois. Com jitter, as tentativas se espalham; sem jitter, saem juntas.
-4. **Conexão zumbi:** com o coletor rodando, abra o Monitor de Recursos do Windows (`resmon`), ache o processo Python do simulador na aba CPU, clique com o botão direito e escolha "Suspender processo". A conexão continua aberta, mas ninguém responde. Veja as 3 falhas seguidas e o fechamento forçado, depois retome o processo.
+4. **Conexão zumbi:** com o coletor rodando, abra o Monitor de Recursos do Windows (`resmon`), ache o processo Python do simulador na aba CPU, clique com o botão direito e escolha "Suspender processo". A conexão continua aberta, mas ninguém responde. Veja as 3 falhas seguidas e o fechamento forçado, depois retome o processo. Repare num detalhe: com o simulador suspenso, a reconexão "funciona", porque o Windows aceita a conexão na fila do socket mesmo sem o processo rodar. As leituras voltam a dar timeout e o ciclo se repete sem o backoff crescer. Como você mudaria o `Reconectador` para só considerar a conexão de volta depois da primeira **leitura** bem-sucedida? (→ P08)
 5. **A conta fecha:** num teste de 60 s com uma queda no meio, confira se varreduras + falhas de leitura + varreduras puladas ficam perto de 60.
 6. Leia `tests/test_resiliencia.py`. O relógio, o sorteio e o cliente Modbus são falsos, então o teste do backoff roda em milissegundos e dá sempre o mesmo resultado.
-7. **Para pensar:** durante uma queda, o JSONL fica com um **buraco** de horário. A alternativa é gravar, para cada horário perdido, uma linha `Bad` com motivo `BadNoCommunication` (o nome vem do OPC-UA). Qual das duas facilita mais calcular "% de dados válidos por hora" (P1, qualidade)? E qual gasta menos espaço?
-8. **Opcional:** o `leitor` (19/11) ainda usa o cliente pymodbus com a reconexão automática ligada **e** o laço próprio de reconexão. Troque-o para usar o `Reconectador`.
+7. **Para pensar:** durante uma queda, o JSONL fica com um **buraco** de horário. A alternativa é gravar, para cada horário perdido, uma linha `Bad` com motivo `BadNoCommunication` (o nome vem do OPC-UA). Qual das duas facilita mais calcular "% de dados válidos por hora" (P1, qualidade)? E qual gasta menos espaço? (→ P05)
+8. **Opcional:** o `leitor` (19/11) ainda usa o cliente pymodbus com a reconexão automática ligada **e** o laço próprio de reconexão. Troque-o para usar o `Reconectador`. (→ P07)
+
+**Resultados (02/12)**, medidos nos JSONL de `dados/`, `dados1/` e `dados2/` (esperas, tentativas e zumbis só aparecem no log):
+
+| Exercício | Resultado |
+|---|---|
+| 1 e 2. Queda de ~60 s, com tetos diferentes | Três execuções com buracos de 64, 62,5 e 62 s |
+| 3. Jitter, dois coletores | **Com jitter**, os dois caíram juntos, mas voltaram com 18 s e 30 s de diferença (17:55:09 × 17:55:27 e 17:57:49 × 17:58:19). **Sem jitter**, voltaram no mesmo instante, com 0,2 s de diferença (18:00:28) |
+| 4. Conexão zumbi | Buraco de 35 s na execução das 18:05, compatível com o simulador suspenso |
+| 5. A conta fecha | Teste de 58 s, já com a conexão em segundo plano: 46 varreduras e um buraco de 14 s, ou seja, cerca de 60 horários |
+
+O exercício 3 mostra os dois lados do jitter. Ele espalha as tentativas, que é o objetivo, mas um dos coletores ficou até 30 s a mais sem dados depois de o simulador voltar. O custo do jitter é o atraso de retomada, limitado pelo teto. (→ P06)
