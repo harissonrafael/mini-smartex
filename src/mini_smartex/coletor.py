@@ -30,6 +30,10 @@ SQLite (`buffer_local.py`, arquivo `buffer/coletor.sqlite`) antes do destino.
 Se o destino cair, nada é descartado: o buffer guarda e reenvia depois, mesmo
 depois de reiniciar o coletor. `--sem-buffer` volta ao comportamento de 24/11.
 
+Postgres (30/11): `--destino postgres` grava na tabela smartex.leitura (banco
+em `docker compose up -d`, schema em `sql/001_schema.sql`). Reenvios do buffer
+caem no ON CONFLICT e são contados como repetidos.
+
 Resiliência (25/11): a conexão com o CLP é tratada por `LeitorModbus`, com
 backoff exponencial com teto e jitter (`resiliencia.py`) e detecção de conexão
 "zumbi" (aberta, mas sem responder).
@@ -469,7 +473,16 @@ async def executar(args: argparse.Namespace) -> None:
     reconectador = Reconectador(client.connect, backoff)
     leitor = LeitorModbus(client, reconectador, inicio, quantidade)
 
-    destino_final: Destino = DestinoJsonl(Path(args.saida))
+    destino_final: Destino
+    destino_pg = None
+    if args.destino == "postgres":
+        from mini_smartex.banco import DestinoPostgres
+
+        destino_final = destino_pg = DestinoPostgres(args.dsn, tags)
+        descricao_destino = "Postgres"
+    else:
+        destino_final = DestinoJsonl(Path(args.saida))
+        descricao_destino = args.saida
     if args.destino_fora_se:
         destino_final = DestinoComFalhaSimulada(destino_final, Path(args.destino_fora_se))
     saf: StoreAndForward | None = None
@@ -487,14 +500,18 @@ async def executar(args: argparse.Namespace) -> None:
         destino = saf
 
     def situacao() -> str:
-        texto = leitor.situacao()
-        return f"{texto} | {saf.situacao()}" if saf else texto
+        partes = [leitor.situacao()]
+        if saf:
+            partes.append(saf.situacao())
+        if destino_pg:  # inseridas e repetidas (reenvios ignorados pelo ON CONFLICT)
+            partes.append(destino_pg.situacao())
+        return " | ".join(partes)
 
     log.info(
         "Coletando %d tags a cada %g s -> %s%s (Ctrl+C para parar)",
         len(tags),
         args.intervalo,
-        args.saida,
+        descricao_destino,
         "" if args.sem_buffer else f" via buffer {args.buffer}",
     )
     try:
@@ -521,14 +538,16 @@ async def executar(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Coletor v1 do mini-SMARTEX (Modbus -> JSONL)")
+    parser = argparse.ArgumentParser(description="Coletor do mini-SMARTEX (Modbus -> JSONL ou Postgres)")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--porta", type=int, default=5020)
     parser.add_argument("--intervalo", type=float, default=1.0, help="segundos entre varreduras")
     parser.add_argument("--fila", type=int, default=1000, help="tamanho máximo da fila (leituras)")
     parser.add_argument("--lote", type=int, default=50, help="leituras por gravação")
     parser.add_argument("--duracao", type=float, default=None, help="segundos até parar sozinho")
-    parser.add_argument("--saida", default="dados", help="pasta dos arquivos JSONL")
+    parser.add_argument("--destino", choices=["jsonl", "postgres"], default="jsonl", help="para onde vão as leituras")
+    parser.add_argument("--saida", default="dados", help="pasta dos arquivos JSONL (destino jsonl)")
+    parser.add_argument("--dsn", default=None, help="conexão do Postgres (padrão: SMARTEX_DSN ou o banco do docker-compose)")
     parser.add_argument("--reconexao-min", type=float, default=1.0, help="primeira espera do backoff (s)")
     parser.add_argument("--reconexao-max", type=float, default=30.0, help="teto do backoff (s)")
     parser.add_argument("--jitter", type=float, default=0.5, help="0 = sem sorteio; 1 = espera entre 0 e o valor")
@@ -542,7 +561,13 @@ def main() -> None:
 
     tempo.configurar_logging()
     try:
-        asyncio.run(executar(args))
+        if args.destino == "postgres":
+            from mini_smartex.banco import DSN_PADRAO, rodar
+
+            args.dsn = args.dsn or DSN_PADRAO
+            rodar(executar(args))  # no Windows, o psycopg assíncrono precisa do SelectorEventLoop
+        else:
+            asyncio.run(executar(args))
     except KeyboardInterrupt:
         print("Coletor encerrado")
 

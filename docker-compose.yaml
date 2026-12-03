@@ -1,0 +1,34 @@
+# Banco do mini-SMARTEX: PostgreSQL 17 com a extensão TimescaleDB (a imagem já
+# a instala; em 30/11 usamos só o Postgres puro, e o Timescale entra em 01/12).
+#
+# No WSL, dentro desta pasta:
+#     docker compose up -d          # sobe o banco (porta 5433 no Windows)
+#     docker compose ps             # deve mostrar "healthy"
+#     docker compose exec banco psql -U smartex
+#     docker compose down           # para (os dados ficam no volume)
+#     docker compose down -v        # para e APAGA os dados (o schema é recriado na próxima subida)
+#
+# Porta 5433 para não brigar com o Postgres do Airflow (5432).
+services:
+  banco:
+    image: timescale/timescaledb:latest-pg17
+    environment:
+      POSTGRES_USER: smartex
+      POSTGRES_PASSWORD: smartex
+      POSTGRES_DB: smartex
+    ports:
+      - "5433:5432"
+    volumes:
+      - banco-dados:/var/lib/postgresql/data
+      # O schema roda só na PRIMEIRA subida (volume vazio). Montamos o arquivo, e
+      # não a pasta inteira, para não esconder os scripts de instalação do Timescale
+      # que a imagem já traz em /docker-entrypoint-initdb.d.
+      - ./sql/001_schema.sql:/docker-entrypoint-initdb.d/100_schema_smartex.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "smartex", "-d", "smartex"]
+      interval: 5s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  banco-dados:

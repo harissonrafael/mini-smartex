@@ -132,6 +132,8 @@ Registro central das dúvidas que surgem nas atividades e das definições adota
 | P07 | 25/11 · resiliência, exercício 8 | 02/12 | O `leitor` (19/11) tem duas reconexões disputando a conexão: a do pymodbus e a própria. Vale migrar para o `Reconectador`? | Aberta (opcional) | Fica para depois; o coletor já usa a política nova |
 | P08 | 25/11 · resiliência, exercício 4 | 02/12 | Com o simulador suspenso, a reconexão "funciona" (o Windows aceita a conexão na fila do socket mesmo com o processo parado), as leituras voltam a dar timeout e o ciclo se repete sem o backoff crescer. Como mudar o `Reconectador` para só considerar a conexão de volta depois da primeira **leitura** bem-sucedida? | Aberta | — |
 | P09 | 26/11 · store-and-forward, exercício 8 | 02/12 | Quanto tempo de destino fora o buffer precisa aguentar (disco do coletor)? Ao encher, descartar as leituras mais antigas ou as mais novas? | Aberta | Define o limite da D14; vale levar ao time |
+| P10 | 30/11 · série temporal, exercício 8 | 03/12 | O FINDER traz dados de texto (`FIN_PRODUTO`, `FIN_LOTE_ID`). Eles não cabem na coluna `valor` numérica. Onde guardar? | Aberta | Liga com o modelo de lote (fato por lote, P2) |
+| P11 | 30/11 · série temporal, exercício 7 | 03/12 | Com ~165 bytes por linha (medido com dados sintéticos), 950 mil linhas por dia dão ~150 MB/dia e ~55 GB/ano sem compressão. Quanto tempo de dado bruto guardar, e a partir de quando só agregados? | Aberta | Compressão e retenção do TimescaleDB em 01/12; a retenção vale levar ao time |
 
 ### Decisões
 
@@ -151,6 +153,11 @@ Registro central das dúvidas que surgem nas atividades e das definições adota
 | D12 | 26/11 · store-and-forward | 02/12 | Entre o coletor e o destino há um buffer local em SQLite (WAL, `synchronous=NORMAL`); um encaminhador envia na ordem de chegada, com backoff | O destino pode cair sem perder leituras, inclusive com o coletor reiniciado | Adotada |
 | D13 | 26/11 · store-and-forward | 02/12 | Entrega **pelo menos uma vez**: o buffer só apaga depois de o destino aceitar; o destino descarta repetições pelo `id` | Exatamente uma vez exigiria transação entre o buffer e o destino; idempotência pelo `id` é mais simples e robusta | Adotada |
 | D14 | 26/11 · store-and-forward | 02/12 | Buffer de até 1 milhão de leituras (~1 dia), descartando as mais antigas | Ponto de partida; o limite real depende da P09 | Provisória |
+| D15 | 30/11 · série temporal | 03/12 | Tabela `smartex.leitura` no formato longo; o formato largo só como view (`leitura_larga`) | Tag nova não muda a tabela; cada leitura carrega a própria qualidade | Adotada |
+| D16 | 30/11 · série temporal | 03/12 | Chave primária `(tag, ts)` e gravação com `ON CONFLICT DO NOTHING`, em lote com `unnest` | Fecha a entrega "pelo menos uma vez" (D13): reenvio vira "repetida", sem erro | Adotada |
+| D17 | 30/11 · série temporal | 03/12 | Bits gravados como 0/1 na coluna numérica `valor` | No formato longo, todas as tags dividem a mesma coluna | Adotada |
+| D18 | 30/11 · série temporal | 03/12 | Coluna `recebido_em` (padrão `now()`) ao lado do `ts` da coleta | Mede o atraso de chegada (dado atrasado, P02) | Adotada |
+| D19 | 30/11 · série temporal | 03/12 | Banco do mini-SMARTEX em container próprio (`timescale/timescaledb:latest-pg17`, porta 5433), separado do Postgres do Airflow | O banco de metadados do Airflow não deve guardar dado de processo; a imagem já traz o Timescale para 01/12 | Adotada |
 
 ## Atividades de 19/11: tipos de dados no Modbus
 
@@ -441,3 +448,66 @@ Status (5 s): 16 varreduras (+5), 0 falhas (+0), 0 puladas (+0), 0 descartadas (
 Dois comportamentos que valem anotar:
 - **O backlog vai para o arquivo da primeira leitura enviada.** O `DestinoJsonl` nomeia o arquivo pela primeira leitura que recebe. Na volta, essa leitura é o atraso da execução anterior, então as execuções encadeadas caem no mesmo arquivo. É o esperado: o arquivo reflete o horário da coleta, não o do envio.
 - **Uma varredura pode chegar dividida.** A varredura das 09:54:10 chegou com 9 tags num arquivo e 2 no seguinte, porque o lote do buffer não respeita a fronteira da varredura. Nada se perdeu (as 11 estão lá), mas quem consome não pode supor que uma varredura chega inteira de uma vez. No banco (P1), isso não importa: cada leitura é uma linha com o seu `ts`.
+
+## Atividades de 30/11: série temporal no PostgreSQL
+
+As leituras agora podem ir para uma tabela no Postgres, em vez dos arquivos JSONL. O banco roda em Docker, com a imagem do TimescaleDB, que traz o Postgres 17 e a extensão do Timescale (só vamos usar a extensão em 01/12).
+
+```
+produtor → fila → consumidor → buffer (SQLite) → encaminhador → Postgres (smartex.leitura)
+```
+
+| Arquivo | O que é |
+|---|---|
+| `docker-compose.yaml` | Sobe o banco na porta **5433** (a 5432 é do Postgres do Airflow) |
+| `sql/001_schema.sql` | Schema `smartex`: tabelas `tag` e `leitura`, índice BRIN e a view `leitura_larga`. Roda sozinho na primeira subida |
+| `src/mini_smartex/banco.py` | `DestinoPostgres` (usado pelo coletor) e o comando `importar` |
+| `consultas/30-11-serie-temporal.sql` | 10 consultas de série temporal para os exercícios |
+
+**Subir o banco** (no WSL, dentro da pasta do projeto):
+
+```bash
+cd "/mnt/c/Users/harisson_maia/MPT - SMARTEX/workspaces/python/mini-smartex"
+docker compose up -d
+docker compose ps          # espere o "healthy"
+```
+
+**No Windows** (Git Bash, na mesma pasta):
+
+```bash
+uv sync                                        # instala o psycopg (driver do Postgres)
+uv run importar dados dados1 dados2            # carrega os JSONL antigos no banco
+uv run coletor --destino postgres --status 5   # coletor gravando no banco (via buffer)
+```
+
+No DBeaver, crie uma conexão PostgreSQL com `localhost:5433`, banco `smartex`, usuário `smartex` e senha `smartex`.
+
+Se o `uv sync` falhar no `psycopg-binary` por falta de pacote pronto para o Python 3.15, fixe o projeto no 3.14 com `uv python pin 3.14` e rode `uv sync` de novo. O `requires-python` (>= 3.13) já aceita.
+
+**Decisões de projeto (e por quê)**
+
+| Decisão | Por quê |
+|---|---|
+| Tabela no formato **longo**: `(ts, tag, valor, qualidade, status, ts_fonte, recebido_em)` | Uma tag nova é só uma linha a mais, sem mudar a tabela. Cada leitura carrega a própria qualidade. É o mesmo formato do JSONL e o que o TimescaleDB espera |
+| O formato **largo** (uma coluna por tag) existe só como **view** (`smartex.leitura_larga`) | Bom para olhar e para o pandas, ruim para guardar: cada tag nova muda a tabela, e a qualidade de cada valor não cabe numa linha só |
+| Chave primária `(tag, ts)`, a mesma do `id` do coletor; gravação com `ON CONFLICT (tag, ts) DO NOTHING` | Fecha a garantia "pelo menos uma vez" do store-and-forward (D13): o reenvio é contado como **repetida** e ignorado, sem erro |
+| Um `INSERT ... SELECT FROM unnest(arrays)` por lote | Uma ida ao banco por lote, em vez de uma por leitura, e o `rowcount` diz exatamente quantas entraram. O `COPY`, ainda mais rápido, fica para 08/12 |
+| Bits (falhas, emergência) viram 0/1 na coluna `valor` | No formato longo, todas as tags dividem a coluna `valor`, que é numérica |
+| `recebido_em` (padrão `now()`) | Mede o atraso entre a coleta e a gravação: é como se vê o "dado atrasado" da P02 |
+| Índice **BRIN** em `ts`, além da chave primária | A chave serve para "uma tag num período"; o BRIN serve para "todas as tags num período" e ocupa quase nada (24 kB contra 6 MB da chave, com 78 mil linhas) |
+| Tags no banco são uma **cópia** do dicionário: o coletor faz upsert ao conectar | O dicionário continua sendo a fonte única (D01); a chave estrangeira `leitura.tag → tag.tag` barra tag desconhecida |
+| `ALTER DATABASE ... SET timezone = 'America/Sao_Paulo'` | O banco guarda o instante (`timestamptz`); o fuso só muda a exibição, como o `tempo.FUSO` (D02) |
+| No Windows, o coletor com `--destino postgres` e o `importar` usam o `SelectorEventLoop` | O psycopg assíncrono não funciona com o loop padrão do asyncio no Windows (Proactor) |
+
+**O que conferi aqui:** subi um Postgres 16 de verdade, rodei o schema duas vezes (é idempotente) e carreguei 2 horas de leituras sintéticas do simulador, com um buraco de 60 s e um curto de 30 s na pressão. As 10 consultas rodaram. Reenviar um lote já gravado deu `INSERT 0 0`. Com as 78.540 linhas, a tabela com índices ficou em **165 bytes por linha**.
+
+**Exercícios**
+
+1. **Suba o banco** e conecte o DBeaver. Abra `smartex.tag`: ela fica vazia até o primeiro `importar` ou coletor.
+2. **Importe o histórico:** `uv run importar dados dados1 dados2`. Anote as inseridas de cada arquivo. Rode **de novo**: tudo deve sair como repetidas, porque o `importar` é idempotente. Isso é um *backfill* seguro.
+3. **Coletor no banco:** com o simulador rodando, `uv run coletor --destino postgres --status 5`. Acompanhe "inseridas" na linha de status e rode as consultas 1 e 2 de `consultas/30-11-serie-temporal.sql`.
+4. **O banco cai de verdade:** com o coletor rodando, `docker compose stop banco` no WSL, espere uns 30 s e `docker compose start banco`. O buffer guarda e reenvia, sem precisar do arquivo `FORA`. Depois rode a consulta 5 (buracos) e a 6 (atraso de chegada): o que mostram para o período da queda?
+5. **Completude e qualidade:** rode a consulta 4. Simule um curto (`uv run simulador --curto 30`) e um buraco (derrube o simulador por 30 s) e veja como cada um aparece: o curto baixa o `pct_good`, o buraco baixa o `pct_completo`. Isso ajuda a responder a P05.
+6. **Fuso:** rode a consulta 8, depois `SET timezone = 'UTC';` e rode de novo. A hora mostrada muda, o instante não. Volte com `RESET timezone;`.
+7. **Espaço e plano:** rode a consulta 9 para ver quanto os seus dados ocupam hoje. Depois, com uns 10 a 15 minutos de coleta no banco, rode a 9b: ela mede o espaço por minuto e projeta quanto ocupa um dia (11 tags a 1 s = 950 mil linhas) e um ano, sem precisar coletar um dia inteiro. Depois rode a consulta 10 e compare os dois planos. Guarde os números: em 01/12 a compressão do TimescaleDB vai reduzir isso. (→ P11)
+8. **Para pensar:** no dicionário de dados, três variáveis vêm do FINDER: `FIN_LOTE_ID` e `FIN_PRODUTO` (texto) e `FIN_CONSUMO_KG` (número), todas registradas **uma vez por lote**, e não a cada segundo como as do CLP. A "tabela lote" que aparece na coluna `endereco` dessas linhas é a **origem**, no sistema FINDER do cliente; no nosso banco ainda não existe lugar para esses dados. Eles caberiam na nossa tabela `smartex.leitura`, cuja coluna `valor` é numérica (`double precision`)? Se não, onde guardá-los, e como ligá-los às leituras do CLP que aconteceram durante cada lote? (→ P10)
