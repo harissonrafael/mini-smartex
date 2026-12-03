@@ -11,6 +11,7 @@ Versão de estudo, em escala reduzida, do pipeline de dados do projeto SMARTEX (
 | 23/11 | 23/11 | OPC-UA com StatusCode e timestamps | [Atividades de 23/11](#atividades-de-2311-opc-ua-em-produção) |
 | 24/11 | 02/12 | Coletor v1 com asyncio produtor/consumidor | [Atividades de 24/11](#atividades-de-2411-coletor-v1-asyncio-produtorconsumidor) |
 | 25/11 | 02/12 | Resiliência: backoff com teto e jitter, conexão zumbi e status periódico | [Atividades de 25/11](#atividades-de-2511-resiliência-backoff-com-jitter-e-conexão-zumbi) |
+| 26/11 | 02/12 e 03/12 | Store-and-forward: buffer local em SQLite, entrega pelo menos uma vez e o comando `conferir` | [Atividades de 26/11](#atividades-de-2611-store-and-forward-buffer-local-em-sqlite) |
 
 Dúvidas em aberto e decisões já tomadas ficam centralizadas em [Perguntas e decisões](#perguntas-e-decisões).
 
@@ -426,3 +427,17 @@ Status (5 s): 16 varreduras (+5), 0 falhas (+0), 0 puladas (+0), 0 descartadas (
 6. **Destino lento, de novo:** repita o exercício 4 de 24/11 (`await asyncio.sleep(2)` em `DestinoJsonl.gravar`, `--fila 50 --lote 10`), agora com o buffer. Compare as descartadas e o tamanho do buffer. Depois desfaça.
 7. Leia `tests/test_buffer_local.py`, principalmente `test_pelo_menos_uma_vez_pode_duplicar`: o destino grava, a confirmação se perde, e o lote chega duas vezes com o mesmo `id`.
 8. **Para pensar:** quanto tempo de destino fora o buffer precisa aguentar? E, ao encher, é melhor descartar as leituras mais antigas (como hoje) ou as mais novas? (→ P09)
+
+**Resultados (03/12)**, medidos com o `conferir` nos arquivos de `dados/` (de 02/12 22:25 a 03/12 09:54):
+
+| Exercício | Resultado |
+|---|---|
+| 1. Destino fora, com buffer | Execuções de 50 s, 184 s e 70 s com **0 buracos, 0 duplicadas e 0 fora de ordem**: a queda do destino não deixou marca no dado |
+| 2. Sem buffer | Buracos de 43 s e 21 s (22:35 e 22:37): as leituras recusadas pelo destino se perderam |
+| 3 e 4. Reinício, com parada limpa e à força | O arquivo `leituras-2026-12-03T09-04-31.jsonl` junta **três execuções** (09:04:31–09:04:59, 09:24:00–09:24:22 e 09:35:38–09:44:32): cada uma começou enviando o que tinha ficado no buffer. Os únicos buracos são os intervalos entre as execuções, todas as varreduras têm as 11 tags e não há duplicadas |
+| 6. Destino lento, com buffer | Execução de 60 s (09:53:10) sem descartes nem buracos. Duas leituras da última varredura ficaram no buffer e saíram na execução seguinte, num arquivo próprio |
+| Buffer no fim | Vazio (0 pendentes) |
+
+Dois comportamentos que valem anotar:
+- **O backlog vai para o arquivo da primeira leitura enviada.** O `DestinoJsonl` nomeia o arquivo pela primeira leitura que recebe. Na volta, essa leitura é o atraso da execução anterior, então as execuções encadeadas caem no mesmo arquivo. É o esperado: o arquivo reflete o horário da coleta, não o do envio.
+- **Uma varredura pode chegar dividida.** A varredura das 09:54:10 chegou com 9 tags num arquivo e 2 no seguinte, porque o lote do buffer não respeita a fronteira da varredura. Nada se perdeu (as 11 estão lá), mas quem consome não pode supor que uma varredura chega inteira de uma vez. No banco (P1), isso não importa: cada leitura é uma linha com o seu `ts`.
