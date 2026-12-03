@@ -5,8 +5,11 @@ testar com relógio e sorteio falsos:
 
 - `Backoff` calcula quanto esperar antes da próxima tentativa.
 - `Reconectador` decide **se** é hora de tentar, sem nunca segurar o chamador:
-  fora da hora, devolve False na hora. Assim o produtor do coletor continua no
-  ritmo e cada varredura perdida fica contada (`falhas_leitura`).
+  fora da hora, devolve False na hora; na hora, dispara a conexão em segundo
+  plano e só espera um instante por ela. Uma conexão recusada pode levar o
+  timeout inteiro (~2 s no Windows), e o produtor não pode ficar preso nisso.
+  Assim ele continua no ritmo e cada varredura perdida fica contada
+  (`falhas_leitura`).
 
 Por que não deixar a reconexão com o pymodbus? Ele já tem uma (exponencial, sem
 jitter, em segundo plano). Com duas políticas disputando a mesma conexão, fica
@@ -16,6 +19,8 @@ contadores.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 import random
 import time
@@ -72,8 +77,13 @@ class Reconectador:
         conectar: Callable[[], Awaitable[bool]],
         backoff: Backoff,
         relogio: Callable[[], float] = time.monotonic,
+        espera_max: float = 0.05,
     ) -> None:
         self._conectar = conectar
+        # Quanto `tentar` espera pela conexão antes de devolver o controle. Basta
+        # para uma conexão boa na rede local; uma lenta segue em segundo plano.
+        self.espera_max = espera_max
+        self._tentativa: asyncio.Task[bool] | None = None
         self.backoff = backoff
         self._relogio = relogio
         self.proxima_tentativa = 0.0  # 0 = pode tentar já
@@ -87,24 +97,47 @@ class Reconectador:
         if self.caiu_em is None:
             self.caiu_em = self._relogio()
 
+    @property
+    def conectando(self) -> bool:
+        """Há uma tentativa de conexão em andamento (ou terminada e ainda não vista)."""
+        return self._tentativa is not None
+
     def situacao(self) -> str:
         """Resumo da queda para a linha de status do coletor."""
         agora = self._relogio()
         fora = agora - self.caiu_em if self.caiu_em is not None else 0.0
-        proxima = max(0.0, self.proxima_tentativa - agora)
-        return (
-            f"CLP fora há {fora:.0f} s ({self.backoff.tentativas} tentativa(s) falha(s), "
-            f"próxima em {proxima:.0f} s)"
-        )
+        if self.conectando:
+            proxima = "conectando..."
+        else:
+            proxima = f"próxima em {max(0.0, self.proxima_tentativa - agora):.0f} s"
+        return f"CLP fora há {fora:.0f} s ({self.backoff.tentativas} tentativa(s) falha(s), {proxima})"
 
     async def tentar(self) -> bool:
-        """Uma tentativa, se já for a hora. Devolve True se conectou."""
-        agora = self._relogio()
-        self.perdeu_conexao()
-        if agora < self.proxima_tentativa:
-            return False  # ainda esperando o backoff: não segura o produtor
+        """Uma tentativa, se já for a hora. Devolve True se conectou.
 
-        if await self._conectar():
+        Nunca segura o chamador por mais de `espera_max`: a conexão roda numa
+        tarefa própria, e o resultado é visto numa chamada seguinte.
+        """
+        self.perdeu_conexao()
+        if self._tentativa is None:
+            if self._relogio() < self.proxima_tentativa:
+                return False  # ainda esperando o backoff: não segura o produtor
+            log.info("Tentando conectar ao CLP (tentativa %d)...", self.backoff.tentativas + 1)
+            self._tentativa = asyncio.create_task(self._conectar(), name="conectar")
+
+        # asyncio.wait não cancela a tarefa no timeout: ela segue em segundo plano
+        await asyncio.wait({self._tentativa}, timeout=self.espera_max)
+        if not self._tentativa.done():
+            return False  # conexão em andamento; o resultado sai numa próxima chamada
+
+        tarefa, self._tentativa = self._tentativa, None
+        try:
+            conectou = tarefa.result()
+        except Exception as erro:  # connect que levanta em vez de devolver False
+            log.warning("Erro ao conectar: %r", erro)
+            conectou = False
+
+        if conectou:
             fora = self._relogio() - self.caiu_em if self.caiu_em is not None else 0.0
             if self.ja_conectou:
                 self.reconexoes += 1
@@ -130,3 +163,11 @@ class Reconectador:
             espera,
         )
         return False
+
+    async def encerrar(self) -> None:
+        """Cancela a tentativa em andamento (na saída do coletor)."""
+        if self._tentativa is not None:
+            self._tentativa.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._tentativa
+            self._tentativa = None

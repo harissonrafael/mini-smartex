@@ -374,7 +374,9 @@ class LeitorModbus:
         self.conexoes_zumbis = 0
 
     async def ler(self) -> dict[int, int] | None:
-        if not self.client.connected:
+        # `conectando` cobre a corrida em que a conexão em segundo plano já abriu,
+        # mas o Reconectador ainda não viu o resultado (zerar backoff, contar).
+        if not self.client.connected or self.reconectador.conectando:
             if not await self.reconectador.tentar():
                 return None
             self.falhas_seguidas = 0
@@ -451,6 +453,7 @@ async def executar(args: argparse.Namespace) -> None:
             situacao=leitor.situacao,
         )
     finally:
+        await reconectador.encerrar()
         client.close()
         log.info(
             "Conexão: %d reconexões, %d tentativas falhas, %d conexões zumbis fechadas",

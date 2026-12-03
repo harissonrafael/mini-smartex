@@ -4,6 +4,7 @@ Sem rede e sem pymodbus: relógio, sorteio e cliente Modbus são falsos.
 """
 
 import asyncio
+import logging
 
 import pytest
 
@@ -249,3 +250,109 @@ def test_leitor_situacao_sem_conexao_usa_o_reconectador():
     leitor = montar_leitor(ClienteFalso([], conecta=False))
     asyncio.run(leitor.ler())
     assert leitor.situacao().startswith("CLP fora há")
+
+
+# ------------------------------------------------------------------ conexão em segundo plano
+def test_conexao_lenta_nao_segura_quem_chama():
+    liberar = None
+
+    async def conectar_lento():
+        await liberar.wait()  # só conecta quando o teste deixar
+        return True
+
+    r = Reconectador(conectar_lento, Backoff(jitter=0), Relogio(), espera_max=0.01)
+
+    async def roteiro():
+        nonlocal liberar
+        liberar = asyncio.Event()
+        relogio = asyncio.get_running_loop()
+        inicio = relogio.time()
+        assert await r.tentar() is False  # conexão segue em segundo plano
+        assert relogio.time() - inicio < 0.1  # e não segurou o chamador
+        assert r.conectando
+        assert r.situacao().endswith("conectando...)")
+        assert await r.tentar() is False  # ainda em andamento: não abre outra
+        liberar.set()
+        assert await r.tentar() is True  # agora vê o resultado
+        assert not r.conectando
+
+    asyncio.run(roteiro())
+
+
+def test_conexao_recusada_em_segundo_plano_conta_falha_e_aplica_backoff():
+    async def recusar():
+        await asyncio.sleep(0.05)  # como o connect que espera o timeout
+        raise OSError("conexão recusada")
+
+    relogio = Relogio()
+    r = Reconectador(recusar, Backoff(base=1, jitter=0), relogio, espera_max=0.01)
+
+    async def roteiro():
+        assert await r.tentar() is False  # em andamento
+        await asyncio.sleep(0.1)
+        assert await r.tentar() is False  # terminou com erro
+        assert r.tentativas_falhas == 1
+        assert r.proxima_tentativa == relogio.t + 1  # backoff aplicado
+        assert await r.tentar() is False  # fora da hora: nem tenta
+        assert not r.conectando
+
+    asyncio.run(roteiro())
+
+
+def test_encerrar_cancela_a_tentativa_em_andamento():
+    async def nunca_conecta():
+        await asyncio.sleep(3600)
+        return True
+
+    r = Reconectador(nunca_conecta, Backoff(jitter=0), Relogio(), espera_max=0.01)
+
+    async def roteiro():
+        await r.tentar()
+        tarefa = r._tentativa
+        await r.encerrar()
+        assert tarefa.cancelled()
+        assert not r.conectando
+
+    asyncio.run(roteiro())
+
+
+def test_leitor_ve_a_conexao_que_abriu_em_segundo_plano():
+    """Corrida: o client já está conectado, mas o Reconectador ainda não viu."""
+
+    class ClienteLento(ClienteFalso):
+        async def connect(self):
+            await self.liberar.wait()
+            self.connected = True
+            return True
+
+    cliente = ClienteLento([[10, 20]])
+    reconectador = Reconectador(cliente.connect, Backoff(base=1, jitter=0), Relogio(), espera_max=0.01)
+    leitor = coletor.LeitorModbus(cliente, reconectador, 0, 2, timeout=0.5, erros=(TimeoutError, OSError))
+
+    async def roteiro():
+        cliente.liberar = asyncio.Event()
+        assert await leitor.ler() is None  # conectando em segundo plano
+        cliente.liberar.set()
+        await asyncio.sleep(0.01)  # a conexão abre antes da próxima varredura
+        assert cliente.connected and reconectador.conectando
+        assert await leitor.ler() == {0: 10, 1: 20}
+        assert reconectador.ja_conectou and not reconectador.conectando
+
+    asyncio.run(roteiro())
+
+
+def test_inicio_de_cada_tentativa_aparece_no_log(caplog):
+    caplog.set_level(logging.INFO, logger="resiliencia")
+    relogio = Relogio()
+    conectar, _ = conexao_falsa([False, True])
+    r = Reconectador(conectar, Backoff(base=1, jitter=0), relogio)
+
+    async def roteiro():
+        await r.tentar()  # tentativa 1 falha
+        await r.tentar()  # fora da hora: não tenta, não loga
+        relogio.t += 1
+        await r.tentar()  # tentativa 2 conecta
+
+    asyncio.run(roteiro())
+    inicios = [m.getMessage() for m in caplog.records if m.getMessage().startswith("Tentando")]
+    assert inicios == ["Tentando conectar ao CLP (tentativa 1)...", "Tentando conectar ao CLP (tentativa 2)..."]
