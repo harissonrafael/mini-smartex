@@ -159,6 +159,7 @@ Registro central das dúvidas que surgem nas atividades e das definições adota
 | D17 | 30/11 · série temporal | 03/12 | Bits gravados como 0/1 na coluna numérica `valor` | No formato longo, todas as tags dividem a mesma coluna | Adotada |
 | D18 | 30/11 · série temporal | 03/12 | Coluna `recebido_em` (padrão `now()`) ao lado do `ts` da coleta | Mede o atraso de chegada (dado atrasado, P02) | Adotada |
 | D19 | 30/11 · série temporal | 03/12 | Banco do mini-SMARTEX em container próprio (`timescale/timescaledb:latest-pg17`, porta 5433), separado do Postgres do Airflow | O banco de metadados do Airflow não deve guardar dado de processo; a imagem já traz o Timescale para 01/12 | Adotada |
+| D20 | 25/11 · ajuste seu na linha de status | 03/12 | A linha de status mostra só o que aconteceu no período (varreduras, falhas, reconexões, encaminhadas, inseridas); fila, buffer pendente e "CLP fora há X s" são o estado de agora; o total fica no Resumo do encerramento | Num coletor que roda por dias, o total desde a partida perde sentido; quem lê o log quer saber o agora | Adotada |
 
 ## Atividades de 19/11: tipos de dados no Modbus
 
@@ -352,7 +353,7 @@ Conexão: 1 reconexões, 0 tentativas falhas, 1 conexões zumbis fechadas
 Status (últimos 60 s): 0 varreduras, 58 falhas, 3 puladas, 0 descartadas | fila 0/1000 | CLP fora há 47 s (5 tentativa(s) falha(s), próxima em 12 s)
 ```
 
-`+0` varreduras já indica problema, e a fila enchendo avisa do destino lento antes de começarem os descartes. Nos exercícios, use `--status 5`.
+`0 varreduras` num período já indica problema, e a fila enchendo avisa do destino lento antes de começarem os descartes. Nos exercícios, use `--status 5`.
 
 **Exercícios**
 
