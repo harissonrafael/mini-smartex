@@ -12,6 +12,7 @@ Versão de estudo, em escala reduzida, do pipeline de dados do projeto SMARTEX (
 | 24/11 | 02/12 | Coletor v1 com asyncio produtor/consumidor | [Atividades de 24/11](#atividades-de-2411-coletor-v1-asyncio-produtorconsumidor) |
 | 25/11 | 02/12 | Resiliência: backoff com teto e jitter, conexão zumbi e status periódico | [Atividades de 25/11](#atividades-de-2511-resiliência-backoff-com-jitter-e-conexão-zumbi) |
 | 26/11 | 02/12 e 03/12 | Store-and-forward: buffer local em SQLite, entrega pelo menos uma vez e o comando `conferir` | [Atividades de 26/11](#atividades-de-2611-store-and-forward-buffer-local-em-sqlite) |
+| 30/11 | 03/12 | Série temporal no PostgreSQL: tabela no formato longo, destino idempotente (`ON CONFLICT`), comando `importar` e consultas | [Atividades de 30/11](#atividades-de-3011-série-temporal-no-postgresql) |
 
 Dúvidas em aberto e decisões já tomadas ficam centralizadas em [Perguntas e decisões](#perguntas-e-decisões).
 
@@ -511,3 +512,14 @@ Se o `uv sync` falhar no `psycopg-binary` por falta de pacote pronto para o Pyth
 6. **Fuso:** rode a consulta 8, depois `SET timezone = 'UTC';` e rode de novo. A hora mostrada muda, o instante não. Volte com `RESET timezone;`.
 7. **Espaço e plano:** rode a consulta 9 para ver quanto os seus dados ocupam hoje. Depois, com uns 10 a 15 minutos de coleta no banco, rode a 9b: ela mede o espaço por minuto e projeta quanto ocupa um dia (11 tags a 1 s = 950 mil linhas) e um ano, sem precisar coletar um dia inteiro. Depois rode a consulta 10 e compare os dois planos. Guarde os números: em 01/12 a compressão do TimescaleDB vai reduzir isso. (→ P11)
 8. **Para pensar:** no dicionário de dados, três variáveis vêm do FINDER: `FIN_LOTE_ID` e `FIN_PRODUTO` (texto) e `FIN_CONSUMO_KG` (número), todas registradas **uma vez por lote**, e não a cada segundo como as do CLP. A "tabela lote" que aparece na coluna `endereco` dessas linhas é a **origem**, no sistema FINDER do cliente; no nosso banco ainda não existe lugar para esses dados. Eles caberiam na nossa tabela `smartex.leitura`, cuja coluna `valor` é numérica (`double precision`)? Se não, onde guardá-los, e como ligá-los às leituras do CLP que aconteceram durante cada lote? (→ P10)
+
+**Resultados (03/12)**, medidos no banco com uma consulta de resumo por dia:
+
+| Dia | Linhas | Tags | Primeira | Última | Não Good | Maior atraso (`recebido_em − ts`) | Buracos (por tag) |
+|---|---|---|---|---|---|---|---|
+| 02/12 | 13.761 | 11 | 14:58:11 | 22:38:30 | 27 | 1 dia 05:48 | 931 |
+| 03/12 | 29.018 | 11 | 08:50:36 | 21:28:15 | 49 | 11:55 | 110 |
+
+- **Importar (exercício 2):** as 13.761 linhas de 02/12 são **exatamente** as leituras distintas dos JSONL desse dia, e as 27 "não Good" são o curto do exercício 2 de 24/11. O maior atraso de 1 dia e 5 h é a marca do *backfill*: dado de ontem gravado hoje. Como a chave é `(tag, ts)`, importar de novo não muda a contagem.
+- **Coletor no banco (exercícios 3 a 5):** em 03/12, 8.283 linhas vieram dos JSONL da manhã, e as outras **20.735** (cerca de 31 minutos de coleta) chegaram pelo coletor com `--destino postgres`. As 49 "não Good" são todas dessas execuções, já que os JSONL do dia eram 100 % Good: é o curto do exercício 5.
+- **Buracos:** a contagem é por tag, então 110 = 10 intervalos sem leitura × 11 tags, somando os intervalos entre as execuções e a queda do simulador no exercício 5. A queda do **banco** (exercício 4) não abre buraco: o buffer guarda e reenvia, e ela aparece só como atraso de chegada.
