@@ -213,14 +213,17 @@ def linha_status(
     fila_max: int,
     situacao: str | None = None,
 ) -> str:
-    """Totais com a diferença do período: `58 varreduras (+58), 2 falhas (+2) | fila 11/1000`.
+    """O que aconteceu só no período: `58 varreduras, 2 falhas, ... | fila 11/1000`.
 
-    O total conta o histórico; a diferença conta o *agora* (`+0` varreduras já é
-    sinal de problema). A fila enchendo avisa do destino lento antes do descarte.
+    O coletor roda por dias, então o total desde a partida perde sentido rápido:
+    quem lê o log quer saber o *agora* (`0 varreduras` já é sinal de problema).
+    O total continua no "Resumo" do encerramento. A fila enchendo avisa do
+    destino lento antes do descarte.
     """
-    partes = [f"{atual[campo]} {rotulo} (+{atual[campo] - anterior[campo]})" for campo, rotulo in CAMPOS_STATUS]
-    if atual.get("perdidas"):  # só aparece se houver: sem buffer e com o destino recusando
-        partes.append(f"{atual['perdidas']} perdidas (+{atual['perdidas'] - anterior.get('perdidas', 0)})")
+    partes = [f"{atual[campo] - anterior[campo]} {rotulo}" for campo, rotulo in CAMPOS_STATUS]
+    perdidas = atual.get("perdidas", 0) - anterior.get("perdidas", 0)
+    if perdidas:  # só aparece se houver: sem buffer e com o destino recusando
+        partes.append(f"{perdidas} perdidas")
     texto = ", ".join(partes) + f" | fila {fila_ocupada}/{fila_max}"
     return f"{texto} | {situacao}" if situacao else texto
 
@@ -238,7 +241,7 @@ async def relatar(
         await asyncio.sleep(periodo)
         atual = contadores.copia()
         texto = linha_status(atual, anterior, fila.qsize(), fila.maxsize, situacao() if situacao else None)
-        log.info("Status (%g s): %s", periodo, texto)
+        log.info("Status (últimos %g s): %s", periodo, texto)
         anterior = atual
 
 
@@ -403,6 +406,7 @@ class LeitorModbus:
         self.reconectador = reconectador
         self.inicio, self.quantidade = inicio, quantidade
         self.timeout = timeout
+        self._status_anterior = (0, 0)  # (reconexões, zumbis) no último status
         self.limite_falhas = limite_falhas
         self.erros = erros
         self.falhas_seguidas = 0
@@ -445,10 +449,17 @@ class LeitorModbus:
             self.falhas_seguidas = 0
 
     def situacao(self) -> str:
-        """Estado da conexão para a linha de status."""
+        """Estado da conexão para a linha de status.
+
+        Reconexões e zumbis contam só o período desde a chamada anterior (cada
+        linha de status fecha um período); os totais seguem nos atributos.
+        """
+        atual = (self.reconectador.reconexoes, self.conexoes_zumbis)
+        reconexoes, zumbis = (a - b for a, b in zip(atual, self._status_anterior))
+        self._status_anterior = atual
         if not self.client.connected:
             return self.reconectador.situacao()
-        texto = f"CLP conectado ({self.reconectador.reconexoes} reconexões, {self.conexoes_zumbis} zumbis)"
+        texto = f"CLP conectado ({reconexoes} reconexões, {zumbis} zumbis)"
         if self.falhas_seguidas:  # pode estar virando zumbi
             texto += f", {self.falhas_seguidas} falha(s) seguida(s)"
         return texto

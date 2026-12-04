@@ -259,3 +259,13 @@ def test_coletor_sem_buffer_conta_lotes_perdidos(tmp_path):
     )
     assert contadores.perdidas > 0
     assert contadores.perdidas + contadores.descartadas == contadores.varreduras
+
+
+def test_situacao_conta_encaminhadas_so_do_periodo(tmp_path):
+    saf = montar(tmp_path, DestinoMemoria())
+    saf.encaminhadas = 33
+    assert saf.situacao() == "buffer 0 pendentes, 33 encaminhadas"
+    saf.encaminhadas = 40
+    assert saf.situacao() == "buffer 0 pendentes, 7 encaminhadas"
+    assert saf.encaminhadas == 40  # o total continua no atributo (e no resumo do fechamento)
+    saf.buffer.fechar()

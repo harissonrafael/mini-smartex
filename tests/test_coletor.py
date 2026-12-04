@@ -198,13 +198,20 @@ def test_todo_diagnostico_tem_qualidade(diag):
 
 
 # ---------------------------------------------------------------- status periódico
-def test_linha_status_mostra_total_e_diferenca_do_periodo():
+def test_linha_status_mostra_so_o_periodo():
     anterior = {"varreduras": 10, "falhas_leitura": 2, "puladas": 0, "descartadas": 0}
     atual = {"varreduras": 10, "falhas_leitura": 7, "puladas": 1, "descartadas": 0}
     assert coletor.linha_status(atual, anterior, 11, 1000, "CLP fora há 5 s") == (
-        "10 varreduras (+0), 7 falhas (+5), 1 puladas (+1), 0 descartadas (+0)"
-        " | fila 11/1000 | CLP fora há 5 s"
+        "0 varreduras, 5 falhas, 1 puladas, 0 descartadas | fila 11/1000 | CLP fora há 5 s"
     )
+
+
+def test_linha_status_mostra_perdidas_so_quando_ha_no_periodo():
+    base = {"varreduras": 5, "falhas_leitura": 0, "puladas": 0, "descartadas": 0}
+    sem_novas = coletor.linha_status({**base, "perdidas": 50}, {**base, "perdidas": 50}, 0, 1000)
+    com_novas = coletor.linha_status({**base, "perdidas": 80}, {**base, "perdidas": 50}, 0, 1000)
+    assert "perdidas" not in sem_novas  # perdas antigas não poluem o status de agora
+    assert "30 perdidas" in com_novas
 
 
 def test_status_aparece_no_log_durante_a_coleta(caplog):

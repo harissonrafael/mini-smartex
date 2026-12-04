@@ -346,10 +346,10 @@ Resumo: 8 varreduras, 3 falhas de leitura, 9 varreduras puladas, 0 leituras desc
 Conexão: 1 reconexões, 0 tentativas falhas, 1 conexões zumbis fechadas
 ```
 
-**Status periódico:** em produção, o coletor quase nunca é encerrado, então os contadores também saem no log a cada 60 s (`--status`, `0` desliga). Cada linha traz o total e, entre parênteses, a diferença no período, mais a ocupação da fila e o estado da conexão:
+**Status periódico:** em produção, o coletor quase nunca é encerrado, então os contadores também saem no log a cada 60 s (`--status`, `0` desliga). Cada linha traz só o que aconteceu no período, inclusive reconexões e zumbis, e depois as encaminhadas do buffer e as inseridas e repetidas no Postgres. O total desde a partida fica no "Resumo" do encerramento: num coletor que roda por dias, ele perde sentido rápido. Já a ocupação da fila, os pendentes do buffer e o "CLP fora há X s" são o **estado de agora**, não contagens:
 
 ```
-Status (60 s): 58 varreduras (+0), 60 falhas (+58), 3 puladas (+3), 0 descartadas (+0) | fila 0/1000 | CLP fora há 47 s (5 tentativa(s) falha(s), próxima em 12 s)
+Status (últimos 60 s): 0 varreduras, 58 falhas, 3 puladas, 0 descartadas | fila 0/1000 | CLP fora há 47 s (5 tentativa(s) falha(s), próxima em 12 s)
 ```
 
 `+0` varreduras já indica problema, e a fila enchendo avisa do destino lento antes de começarem os descartes. Nos exercícios, use `--status 5`.
@@ -413,7 +413,7 @@ No Git Bash, `touch FORA` derruba o destino e `rm FORA` traz de volta. O `confer
 A linha de status ganhou o buffer:
 
 ```
-Status (5 s): 16 varreduras (+5), 0 falhas (+0), 0 puladas (+0), 0 descartadas (+0) | fila 0/1000 | CLP conectado (0 reconexões, 0 zumbis) | buffer 132 pendentes, 33 encaminhadas (destino fora)
+Status (últimos 5 s): 5 varreduras, 0 falhas, 0 puladas, 0 descartadas | fila 0/1000 | CLP conectado (0 reconexões, 0 zumbis) | buffer 132 pendentes, 33 encaminhadas (destino fora)
 ```
 
 **Exercícios**

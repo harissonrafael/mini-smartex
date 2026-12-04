@@ -356,3 +356,12 @@ def test_inicio_de_cada_tentativa_aparece_no_log(caplog):
     asyncio.run(roteiro())
     inicios = [m.getMessage() for m in caplog.records if m.getMessage().startswith("Tentando")]
     assert inicios == ["Tentando conectar ao CLP (tentativa 1)...", "Tentando conectar ao CLP (tentativa 2)..."]
+
+
+def test_leitor_situacao_conta_reconexoes_e_zumbis_so_do_periodo():
+    leitor = montar_leitor(ClienteFalso([[10, 20]]))
+    asyncio.run(leitor.ler())
+    leitor.reconectador.reconexoes, leitor.conexoes_zumbis = 3, 1
+    assert leitor.situacao() == "CLP conectado (3 reconexões, 1 zumbis)"
+    assert leitor.situacao() == "CLP conectado (0 reconexões, 0 zumbis)"  # nada novo desde o último status
+    assert (leitor.reconectador.reconexoes, leitor.conexoes_zumbis) == (3, 1)  # os totais continuam

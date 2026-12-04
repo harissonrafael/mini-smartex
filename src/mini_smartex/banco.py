@@ -109,6 +109,7 @@ class DestinoPostgres:
         self._con: Any = None
         self.inseridas = 0
         self.repetidas = 0  # já estavam no banco: reenvio do store-and-forward ou reimportação
+        self._status_anterior = (0, 0)  # (inseridas, repetidas) no último status
 
     async def _conexao(self):
         if self._con is None or self._con.closed:
@@ -150,11 +151,19 @@ class DestinoPostgres:
         self._con = None
 
     def situacao(self) -> str:
-        return f"Postgres: {self.inseridas} inseridas, {self.repetidas} repetidas"
+        """Para a linha de status: só o período desde a chamada anterior."""
+        inseridas = self.inseridas - self._status_anterior[0]
+        repetidas = self.repetidas - self._status_anterior[1]
+        self._status_anterior = (self.inseridas, self.repetidas)
+        return f"Postgres: {inseridas} inseridas, {repetidas} repetidas"
 
     async def fechar(self) -> None:
         await self._descartar_conexao()
-        log.info("%s (repetidas = já estavam no banco, ignoradas pelo ON CONFLICT)", self.situacao())
+        log.info(
+            "Postgres: %d inseridas, %d repetidas (repetidas = já estavam no banco, ignoradas pelo ON CONFLICT)",
+            self.inseridas,
+            self.repetidas,
+        )
 
 
 # --------------------------------------------------------------------------

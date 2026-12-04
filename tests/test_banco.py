@@ -158,3 +158,11 @@ def test_importar_duas_vezes_nao_duplica(tmp_path):
 def test_sql_de_insercao_usa_on_conflict_pela_chave_da_tabela():
     assert "ON CONFLICT (tag, ts) DO NOTHING" in banco.SQL_INSERIR_LEITURAS
     assert "unnest(" in banco.SQL_INSERIR_LEITURAS
+
+
+def test_situacao_conta_inseridas_e_repetidas_so_do_periodo():
+    _, destino = destino_falso()
+    destino.inseridas, destino.repetidas = 100, 5
+    assert destino.situacao() == "Postgres: 100 inseridas, 5 repetidas"
+    destino.inseridas, destino.repetidas = 160, 5
+    assert destino.situacao() == "Postgres: 60 inseridas, 0 repetidas"

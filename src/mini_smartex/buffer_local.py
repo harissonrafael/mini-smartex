@@ -155,6 +155,7 @@ class StoreAndForward:
         self.tamanho_lote = tamanho_lote
         self.tempo_fechamento = tempo_fechamento
         self.encaminhadas = 0
+        self._encaminhadas_no_status = 0  # total no último status
         self.falhas_destino = 0
         self.destino_fora = False
         self._ha_dados = asyncio.Event()
@@ -206,7 +207,11 @@ class StoreAndForward:
             self.backoff.reiniciar()
 
     def situacao(self) -> str:
-        texto = f"buffer {self.buffer.pendentes} pendentes, {self.encaminhadas} encaminhadas"
+        """Para a linha de status: pendentes é o estado de agora; encaminhadas
+        conta só o período desde a chamada anterior (o total fica no atributo)."""
+        no_periodo = self.encaminhadas - self._encaminhadas_no_status
+        self._encaminhadas_no_status = self.encaminhadas
+        texto = f"buffer {self.buffer.pendentes} pendentes, {no_periodo} encaminhadas"
         return texto + (" (destino fora)" if self.destino_fora else "")
 
     async def fechar(self) -> None:
