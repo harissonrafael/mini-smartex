@@ -1,5 +1,5 @@
-# Banco do mini-SMARTEX: PostgreSQL 17 com a extensão TimescaleDB (a imagem já
-# a instala; em 30/11 usamos só o Postgres puro, e o Timescale entra em 01/12).
+# Banco do mini-SMARTEX: PostgreSQL 17 com a extensão TimescaleDB (hypertable,
+# columnstore, agregado contínuo e retenção desde 01/12: sql/002_timescale.sql).
 #
 # No WSL, dentro desta pasta:
 #     docker compose up -d          # sobe o banco (porta 5433 no Windows)
@@ -20,10 +20,11 @@ services:
       - "5433:5432"
     volumes:
       - banco-dados:/var/lib/postgresql/data
-      # O schema roda só na PRIMEIRA subida (volume vazio). Montamos o arquivo, e
-      # não a pasta inteira, para não esconder os scripts de instalação do Timescale
+      # Os scripts rodam só na PRIMEIRA subida (volume vazio). Montamos os arquivos,
+      # e não a pasta inteira, para não esconder os scripts de instalação do Timescale
       # que a imagem já traz em /docker-entrypoint-initdb.d.
       - ./sql/001_schema.sql:/docker-entrypoint-initdb.d/100_schema_smartex.sql:ro
+      - ./sql/002_timescale.sql:/docker-entrypoint-initdb.d/101_timescale_smartex.sql:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "smartex", "-d", "smartex"]
       interval: 5s

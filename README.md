@@ -135,6 +135,7 @@ Registro central das dúvidas que surgem nas atividades e das definições adota
 | P09 | 26/11 · store-and-forward, exercício 8 | 02/12 | Quanto tempo de destino fora o buffer precisa aguentar (disco do coletor)? Ao encher, descartar as leituras mais antigas ou as mais novas? | Aberta | Define o limite da D14; vale levar ao time |
 | P10 | 30/11 · série temporal, exercício 8 | 03/12 | O FINDER traz dados de texto (`FIN_PRODUTO`, `FIN_LOTE_ID`). Eles não cabem na coluna `valor` numérica. Onde guardar? | Aberta | Liga com o modelo de lote (fato por lote, P2) |
 | P11 | 30/11 · série temporal, exercício 7 | 03/12 | Com ~165 bytes por linha (medido com dados sintéticos), 950 mil linhas por dia dão ~150 MB/dia e ~55 GB/ano sem compressão. Quanto tempo de dado bruto guardar, e a partir de quando só agregados? | Aberta | Compressão e retenção do TimescaleDB em 01/12; a retenção vale levar ao time |
+| P12 | 01/12 · TimescaleDB, exercício 8 | 03/12 | O agregado por minuto só se atualiza sozinho numa janela de 2 dias. Se o buffer segurar dado por mais que isso (banco fora num feriado longo), como esses minutos entram no agregado? | Aberta | Opções: janela maior na política, uma atualização manual depois de grandes atrasos ou uma DAG do Airflow que recalcula por período (P2) |
 
 ### Decisões
 
@@ -160,6 +161,11 @@ Registro central das dúvidas que surgem nas atividades e das definições adota
 | D18 | 30/11 · série temporal | 03/12 | Coluna `recebido_em` (padrão `now()`) ao lado do `ts` da coleta | Mede o atraso de chegada (dado atrasado, P02) | Adotada |
 | D19 | 30/11 · série temporal | 03/12 | Banco do mini-SMARTEX em container próprio (`timescale/timescaledb:latest-pg17`, porta 5433), separado do Postgres do Airflow | O banco de metadados do Airflow não deve guardar dado de processo; a imagem já traz o Timescale para 01/12 | Adotada |
 | D20 | 25/11 · ajuste seu na linha de status | 03/12 | A linha de status mostra só o que aconteceu no período (varreduras, falhas, reconexões, encaminhadas, inseridas); fila, buffer pendente e "CLP fora há X s" são o estado de agora; o total fica no Resumo do encerramento | Num coletor que roda por dias, o total desde a partida perde sentido; quem lê o log quer saber o agora | Adotada |
+| D21 | 01/12 · TimescaleDB | 03/12 | `smartex.leitura` vira hypertable com chunks de 1 dia | Consulta por período só lê os chunks do período; apagar um dia antigo é um DROP de chunk | Adotada |
+| D22 | 01/12 · TimescaleDB | 03/12 | Columnstore com `segmentby = tag` e `orderby = ts DESC` | As consultas filtram por tag; valores vizinhos de uma tag comprimem bem | Adotada |
+| D23 | 01/12 · TimescaleDB | 03/12 | Conversão para columnstore depois de 1 dia no estudo (~7 dias em produção) | O dado recente ainda recebe atrasos do buffer e grava mais rápido no formato de linhas | Provisória |
+| D24 | 01/12 · TimescaleDB | 03/12 | Agregado contínuo `leitura_minuto` (média, mín. e máx. só de Good, contagens), em tempo real, atualizado a cada 5 min numa janela de 2 dias | Resumo para painéis e relatórios sem voltar ao bruto; a janela cobre os atrasos do buffer | Adotada |
+| D25 | 01/12 · TimescaleDB | 03/12 | Retenção do bruto em 90 dias; o agregado por minuto não é apagado | Depende da P11; a janela do agregado fica dentro da retenção | Provisória |
 
 ## Atividades de 19/11: tipos de dados no Modbus
 
@@ -524,3 +530,45 @@ Se o `uv sync` falhar no `psycopg-binary` por falta de pacote pronto para o Pyth
 - **Importar (exercício 2):** as 13.761 linhas de 02/12 são **exatamente** as leituras distintas dos JSONL desse dia, e as 27 "não Good" são o curto do exercício 2 de 24/11. O maior atraso de 1 dia e 5 h é a marca do *backfill*: dado de ontem gravado hoje. Como a chave é `(tag, ts)`, importar de novo não muda a contagem.
 - **Coletor no banco (exercícios 3 a 5):** em 03/12, 8.283 linhas vieram dos JSONL da manhã, e as outras **20.735** (cerca de 31 minutos de coleta) chegaram pelo coletor com `--destino postgres`. As 49 "não Good" são todas dessas execuções, já que os JSONL do dia eram 100 % Good: é o curto do exercício 5.
 - **Buracos:** a contagem é por tag, então 110 = 10 intervalos sem leitura × 11 tags, somando os intervalos entre as execuções e a queda do simulador no exercício 5. A queda do **banco** (exercício 4) não abre buraco: o buffer guarda e reenvia, e ela aparece só como atraso de chegada.
+
+## Atividades de 01/12: TimescaleDB
+
+A tabela `smartex.leitura` vira uma **hypertable**, e o banco passa a cuidar sozinho de três tarefas do dia a dia de uma série temporal: comprimir o que é antigo, manter um resumo por minuto e apagar o bruto depois de um prazo. O coletor e o `importar` não mudam: para quem grava e consulta, a tabela continua se chamando `smartex.leitura`.
+
+| Arquivo | O que é |
+|---|---|
+| `sql/002_timescale.sql` | Hypertable, columnstore, agregado contínuo `smartex.leitura_minuto` e retenção. Num banco novo roda sozinho; no seu, roda uma vez à mão (abaixo) |
+| `consultas/01-12-timescale.sql` | 10 consultas: chunks, exclusão de chunks, `time_bucket` com fuso, agregado por minuto, `time_bucket_gapfill`, espaço, conversão para o columnstore e os jobs |
+
+**Aplicar no seu banco** (pare o coletor antes: a conversão trava a tabela enquanto move as linhas). No WSL, na pasta do projeto:
+
+```bash
+docker compose exec -T banco psql -U smartex -d smartex -v ON_ERROR_STOP=1 < sql/002_timescale.sql
+```
+
+O script pode rodar de novo sem estragar nada: cada passo confere se já foi feito.
+
+**Atenção:** aqui não há TimescaleDB, então este script **não foi testado** por mim. A sintaxe segue a documentação atual (versão 2.18 ou mais nova: `by_range`, `enable_columnstore`, `add_columnstore_policy`). Se algum passo der erro, o `ON_ERROR_STOP` para ali: me mande a mensagem.
+
+**Decisões de projeto (e por quê)**
+
+| Decisão | Por quê |
+|---|---|
+| **Hypertable** com chunks de **1 dia** | Consulta com filtro de tempo só lê os chunks do período, e apagar um dia antigo vira um `DROP` de chunk, instantâneo. Com ~150 MB/dia de bruto (P11), um chunk por dia tem bom tamanho. O dia do chunk é em **UTC** (das 21h às 21h em Brasília): chunk é divisão de armazenamento, e o dia de produção vem do `time_bucket` com fuso (consulta 4). A retenção e a compressão, que trabalham por chunk inteiro, também viram às 21h locais |
+| **Columnstore** com `segmentby = tag` e `orderby = ts DESC` | Leituras de uma mesma tag ficam juntas e em ordem de tempo; valores vizinhos parecidos comprimem muito. As consultas quase sempre filtram por tag |
+| Converter para columnstore depois de **1 dia** | Curto de propósito, para ver funcionando amanhã. Em produção, ~7 dias: o dado recente, que ainda recebe atrasos do buffer, fica no formato de linhas, mais rápido para gravar |
+| **Agregado contínuo** `leitura_minuto`: média, mínimo e máximo só de leituras Good, mais as contagens de leituras e de Good | É o "resumo por minuto" que painéis e relatórios usam; as contagens dão completude (60 por minuto) e qualidade sem voltar ao bruto |
+| **Tempo real** ligado (`materialized_only = false`) | O minuto atual aparece na consulta, lido do bruto, sem esperar a próxima atualização |
+| Atualização a cada 5 min, na janela de **2 dias** até 1 min atrás | A janela precisa cobrir o maior atraso do buffer (D14). Dado mais atrasado que isso só entra no agregado com uma atualização manual (→ P12) |
+| **Retenção** do bruto em 90 dias; o agregado por minuto fica | Provisória até a P11. A janela de atualização (2 dias) fica bem dentro da retenção, para a atualização não "ver" um bruto apagado e apagar os minutos dele |
+
+**Exercícios**
+
+1. **Aplique o script** e rode a consulta 1 de `consultas/01-12-timescale.sql`. Aparece um chunk para cada dia **em UTC** com leituras. Em Brasília, cada chunk vai das 21:00 de um dia às 21:00 do seguinte (meia-noite UTC), e é assim que `range_start` e `range_end` aparecem. Por isso, uma coleta depois das 21h locais já abre o chunk do dia seguinte, e pode haver mais chunks do que os dias em que você coletou. Em 04/12, por exemplo, apareceram três chunks para coletas de 02/12 e 03/12, porque houve coleta depois das 21h de 03/12.
+2. **Exclusão de chunks:** rode a consulta 2 (`EXPLAIN ANALYZE` dos últimos 10 minutos) e conte quantos chunks aparecem no plano: o esperado é um, o do dia UTC atual. Entre 21:00 e 21:10 locais aparecem dois, porque os 10 minutos atravessam a virada do chunk. Compare com a consulta 10 de 30/11, que ainda era a tabela comum.
+3. **Dia local × dia UTC:** rode a consulta 4. Por que algumas leituras do fim do dia 02/12 caem no "dia" 03/12 em UTC? Para relatórios por dia e por turno, qual dos dois usar?
+4. **Agregado por minuto:** com o coletor gravando no banco (`uv run coletor --destino postgres`), rode a consulta 5 algumas vezes. O minuto atual aparece e vai crescendo até 60 leituras. Depois rode a média por minuto de 30/11 (consulta 2) no bruto e compare o tempo das duas.
+5. **Buracos como linhas:** derrube o simulador por uns 2 minutos e rode a consulta 6. Os minutos sem dado aparecem com `media` nula e `leituras` 0, e o `locf` repete o último valor. Qual das duas colunas você mostraria num painel? Isso ajuda a responder a P05.
+6. **Compressão:** anote o espaço na consulta 7, rode o bloco 8 (converte os chunks de dias anteriores) e rode a 1 e a 7 de novo. Quanto o chunk mais antigo encolheu (lembre que ele é um dia UTC, das 21h às 21h)? Use o número na P11.
+7. **Jobs:** rode a consulta 9. Devem aparecer três jobs (columnstore, atualização do agregado e retenção), com o último status e a próxima execução de cada um.
+8. **Para pensar:** o buffer do coletor pode segurar dado por mais de 2 dias se o banco ficar fora num feriado longo. Como garantir que esses minutos entrem no agregado quando o dado chegar? (→ P12)
