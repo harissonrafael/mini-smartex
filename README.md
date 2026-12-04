@@ -13,6 +13,7 @@ Versão de estudo, em escala reduzida, do pipeline de dados do projeto SMARTEX (
 | 25/11 | 02/12 | Resiliência: backoff com teto e jitter, conexão zumbi e status periódico | [Atividades de 25/11](#atividades-de-2511-resiliência-backoff-com-jitter-e-conexão-zumbi) |
 | 26/11 | 02/12 e 03/12 | Store-and-forward: buffer local em SQLite, entrega pelo menos uma vez e o comando `conferir` | [Atividades de 26/11](#atividades-de-2611-store-and-forward-buffer-local-em-sqlite) |
 | 30/11 | 03/12 | Série temporal no PostgreSQL: tabela no formato longo, destino idempotente (`ON CONFLICT`), comando `importar` e consultas | [Atividades de 30/11](#atividades-de-3011-série-temporal-no-postgresql) |
+| 01/12 | 03/12 e 04/12 | TimescaleDB: hypertable, columnstore, agregado contínuo por minuto e retenção | [Atividades de 01/12](#atividades-de-0112-timescaledb) |
 
 Dúvidas em aberto e decisões já tomadas ficam centralizadas em [Perguntas e decisões](#perguntas-e-decisões).
 
@@ -134,7 +135,7 @@ Registro central das dúvidas que surgem nas atividades e das definições adota
 | P08 | 25/11 · resiliência, exercício 4 | 02/12 | Com o simulador suspenso, a reconexão "funciona" (o Windows aceita a conexão na fila do socket mesmo com o processo parado), as leituras voltam a dar timeout e o ciclo se repete sem o backoff crescer. Como mudar o `Reconectador` para só considerar a conexão de volta depois da primeira **leitura** bem-sucedida? | Aberta | — |
 | P09 | 26/11 · store-and-forward, exercício 8 | 02/12 | Quanto tempo de destino fora o buffer precisa aguentar (disco do coletor)? Ao encher, descartar as leituras mais antigas ou as mais novas? | Aberta | Define o limite da D14; vale levar ao time |
 | P10 | 30/11 · série temporal, exercício 8 | 03/12 | O FINDER traz dados de texto (`FIN_PRODUTO`, `FIN_LOTE_ID`). Eles não cabem na coluna `valor` numérica. Onde guardar? | Aberta | Liga com o modelo de lote (fato por lote, P2) |
-| P11 | 30/11 · série temporal, exercício 7 | 03/12 | Com ~165 bytes por linha (medido com dados sintéticos), 950 mil linhas por dia dão ~150 MB/dia e ~55 GB/ano sem compressão. Quanto tempo de dado bruto guardar, e a partir de quando só agregados? | Aberta | Compressão e retenção do TimescaleDB em 01/12; a retenção vale levar ao time |
+| P11 | 30/11 · série temporal, exercício 7 | 03/12 | Com ~165 bytes por linha (medido com dados sintéticos), 950 mil linhas por dia dão ~150 MB/dia e ~55 GB/ano sem compressão. Quanto tempo de dado bruto guardar, e a partir de quando só agregados? | Aberta | 04/12: com os dados reais, a tabela tinha ~160 bytes por linha (6.744 kB para ~43 mil linhas), perto da estimativa. Converter os chunks antigos para o columnstore reduziu o total em 33 %, mas com chunks pequenos; a taxa real se mede com um dia completo. A retenção (D25) segue para decidir com o time |
 | P12 | 01/12 · TimescaleDB, exercício 8 | 03/12 | O agregado por minuto só se atualiza sozinho numa janela de 2 dias. Se o buffer segurar dado por mais que isso (banco fora num feriado longo), como esses minutos entram no agregado? | Aberta | Opções: janela maior na política, uma atualização manual depois de grandes atrasos ou uma DAG do Airflow que recalcula por período (P2) |
 
 ### Decisões
@@ -161,7 +162,7 @@ Registro central das dúvidas que surgem nas atividades e das definições adota
 | D18 | 30/11 · série temporal | 03/12 | Coluna `recebido_em` (padrão `now()`) ao lado do `ts` da coleta | Mede o atraso de chegada (dado atrasado, P02) | Adotada |
 | D19 | 30/11 · série temporal | 03/12 | Banco do mini-SMARTEX em container próprio (`timescale/timescaledb:latest-pg17`, porta 5433), separado do Postgres do Airflow | O banco de metadados do Airflow não deve guardar dado de processo; a imagem já traz o Timescale para 01/12 | Adotada |
 | D20 | 25/11 · ajuste seu na linha de status | 03/12 | A linha de status mostra só o que aconteceu no período (varreduras, falhas, reconexões, encaminhadas, inseridas); fila, buffer pendente e "CLP fora há X s" são o estado de agora; o total fica no Resumo do encerramento | Num coletor que roda por dias, o total desde a partida perde sentido; quem lê o log quer saber o agora | Adotada |
-| D21 | 01/12 · TimescaleDB | 03/12 | `smartex.leitura` vira hypertable com chunks de 1 dia | Consulta por período só lê os chunks do período; apagar um dia antigo é um DROP de chunk | Adotada |
+| D21 | 01/12 · TimescaleDB | 03/12 | `smartex.leitura` vira hypertable com chunks de 1 dia, cortados à meia-noite UTC (21h em Brasília); o dia de produção é calculado com `time_bucket` no fuso local | Consulta por período só lê os chunks do período; apagar um dia antigo é um DROP de chunk. Chunk é armazenamento, não regra de negócio | Adotada |
 | D22 | 01/12 · TimescaleDB | 03/12 | Columnstore com `segmentby = tag` e `orderby = ts DESC` | As consultas filtram por tag; valores vizinhos de uma tag comprimem bem | Adotada |
 | D23 | 01/12 · TimescaleDB | 03/12 | Conversão para columnstore depois de 1 dia no estudo (~7 dias em produção) | O dado recente ainda recebe atrasos do buffer e grava mais rápido no formato de linhas | Provisória |
 | D24 | 01/12 · TimescaleDB | 03/12 | Agregado contínuo `leitura_minuto` (média, mín. e máx. só de Good, contagens), em tempo real, atualizado a cada 5 min numa janela de 2 dias | Resumo para painéis e relatórios sem voltar ao bruto; a janela cobre os atrasos do buffer | Adotada |
@@ -572,3 +573,16 @@ O script pode rodar de novo sem estragar nada: cada passo confere se já foi fei
 6. **Compressão:** anote o espaço na consulta 7, rode o bloco 8 (converte os chunks de dias anteriores) e rode a 1 e a 7 de novo. Quanto o chunk mais antigo encolheu (lembre que ele é um dia UTC, das 21h às 21h)? Use o número na P11.
 7. **Jobs:** rode a consulta 9. Devem aparecer três jobs (columnstore, atualização do agregado e retenção), com o último status e a próxima execução de cada um.
 8. **Para pensar:** o buffer do coletor pode segurar dado por mais de 2 dias se o banco ficar fora num feriado longo. Como garantir que esses minutos entrem no agregado quando o dado chegar? (→ P12)
+
+**Resultados (04/12)**
+
+| Exercício | Resultado |
+|---|---|
+| 1. Script aplicado | Rodou sem erro no banco com os dados de 02/12 e 03/12: três chunks, porque os chunks são dias em UTC (das 21h às 21h em Brasília) |
+| 6. Compressão | A hypertable foi de **6.744 kB** para **4.536 kB** depois de converter os chunks antigos (consulta 8): **−33 %**, ou 2,2 MB a menos |
+
+Por que "só" 33 %:
+- **Pouco dado por chunk.** São ~43 mil linhas divididas em três chunks, e cada chunk tem um custo fixo (índices, metadados do columnstore, páginas de 8 kB) que pesa muito quando ele é pequeno. Um chunk de um dia inteiro (950 mil linhas) comprime bem mais.
+- **Nem tudo foi convertido.** O chunk mais recente (desde as 21h de ontem) continua no formato de linhas, porque o bloco 8 só converte os chunks que terminam antes do começo de hoje.
+
+Para medir a taxa real de compressão, compare **o mesmo chunk** antes e depois na segunda parte da consulta 7, de preferência com um dia completo de coleta. Esse número fecha a conta da P11.
